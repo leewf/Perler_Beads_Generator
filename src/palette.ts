@@ -1,3 +1,4 @@
+import { deltaE2000, rgbToLab } from './colorScience';
 import type { BrandId, PaletteColor } from './types';
 
 const rawColorsCsv = `
@@ -327,6 +328,7 @@ function makePalette(colors: Array<{ code: string; hex: string }>): PaletteColor
     primaryCode: code,
     hex,
     rgb,
+    lab: rgbToLab(...rgb),
     group: family,
     name: `MARD ${code}`,
     codes: {
@@ -359,6 +361,24 @@ export function nearestPaletteColor(
   let bestDistance = Number.POSITIVE_INFINITY;
   for (const color of candidates) {
     const distance = colorDistance(rgb, color.rgb);
+    if (distance < bestDistance) {
+      best = color;
+      bestDistance = distance;
+    }
+  }
+  return best;
+}
+
+export function nearestPaletteColorLab(
+  rgb: [number, number, number],
+  candidates: PaletteColor[] = palette,
+): PaletteColor {
+  let best = candidates[0];
+  if (!best) throw new RangeError('色卡匹配至少需要一个候选色。');
+  const lab = rgbToLab(...rgb);
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (const color of candidates) {
+    const distance = deltaE2000(lab, color.lab);
     if (distance < bestDistance) {
       best = color;
       bestDistance = distance;

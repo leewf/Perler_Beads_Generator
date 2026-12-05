@@ -25,6 +25,7 @@ export type PaletteColor = {
   primaryCode: string;
   hex: string;
   rgb: [number, number, number];
+  lab: [number, number, number];
   codes: Partial<Record<BrandId, string>>;
   group: string;
   name: string;
@@ -93,6 +94,8 @@ export type ConvertOptions = {
   tolerance: number;
   speckleReduction: number;
   generationStyle: GenerationStyle;
+  colorMatch?: 'weighted-rgb' | 'ciede2000';
+  dithering?: boolean;
 };
 
 export type ConvertResult = {

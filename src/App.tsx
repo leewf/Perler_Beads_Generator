@@ -1,12 +1,13 @@
-﻿import WorkspaceCanvas from './WorkspaceCanvas';
+import WorkspaceCanvas from './WorkspaceCanvas';
 import ThreePreview from './ThreePreview';
-import { downloadPrintPdf, downloadPrintPng, downloadProjectJson, downloadUsageWorkbook } from './exporters';
+import { downloadBoardPdf, downloadPrintPdf, downloadPrintPng, downloadPrintSvg, downloadProjectJson, downloadUsageWorkbook } from './exporters';
 import type { PrintExportOptions } from './exporters';
-import { imageFileToBeads } from './imageToBeads';
+import { runPipeline, type PipelineOptions } from './pipeline/index';
+import type { QualityCheck, QualityReport } from './quality/patternQA';
 import { basicPalette, colorDistance, completePalette, getColor, nearestPaletteColor } from './palette';
 import { composeVisibleCells, createLayer, createProject, loadDraft, normalizeProject, saveDraft, withCells, withLayers } from './project';
 import { findIsolatedBeads, summarizeUsage } from './usage';
-import type { ArrowKind, BackgroundMode, BeadProject, ClipboardPattern, CopyMode, GenerationStyle, MirrorDirection, MoveMode, RemoveMode, RightClickAction, ShapeFillMode, ShapeKind, TextDirection, ToolId } from './types';
+import type { ArrowKind, BeadProject, ClipboardPattern, CopyMode, GenerationStyle, MirrorDirection, MoveMode, RemoveMode, RightClickAction, ShapeFillMode, ShapeKind, TextDirection, ToolId } from './types';
 
 const { useEffect, useMemo, useRef, useState } = React;
 
@@ -80,7 +81,48 @@ const ui: Record<Language, any> = {
         toleranceHint: '容差越大，越多接近背景色的像素会被去除；容差越小，边缘保留越多。',
         background: '背景',
         keepBackground: '保留背景',
-        removeWhite: '去除背景',
+        removeWhite: '经典去底',
+        edgeFill: '快速去背景',
+        aiBackground: 'AI 去背景',
+        aiBackgroundHint: '首次使用会下载约 46 MB 的 ISNet 模型。',
+        pixelate: '像素化算法',
+        legacyPixelate: '经典采样',
+        pixeloe: 'PixelOE 高质量',
+        colorMatch: '色彩匹配',
+        perceptualMatch: 'CIEDE2000 感知',
+        rgbMatch: '经典 RGB',
+        denoise: '降噪',
+        denoiseOff: '关闭',
+        denoiseLight: '轻度',
+        denoiseDeep: '深度',
+        stylize: '预处理风格',
+        stylizeNone: '无',
+        stylizeRealistic: '写实增强',
+        stylizeAnime: '二次元',
+        dithering: '抖动（实验性·不推荐用于拼豆）',
+        transparentBackground: '透明背景',
+        transparencyHint: '仅对 PNG 和 SVG 生效',
+        boardPdf: '导出 A4 分板 PDF',
+        qualityReport: '生成质量报告',
+        isolatedBeadRatio: '孤立豆比例',
+        floatingBeads: '悬浮豆数',
+        speckleRatio: '碎色比例',
+        highlightFloatingBeads: '高亮显示悬浮豆',
+        generationFailed: '无法生成此图片。',
+        aiBackgroundFailed: 'AI 去背景失败，可切换到快速去背景。',
+        generationLayerChanged: '目标图层已更改，本次生成结果未应用。',
+        pipelineStages: {
+          decode: '正在读取图片…',
+          background: '正在去背景…',
+          denoise: '正在降噪…',
+          stylize: '正在风格化…',
+          pixelate: '正在像素化…',
+          match: '正在匹配拼豆色卡…',
+          quality: '正在检查图纸质量…',
+          download: (percent: string) => `正在下载 ISNet 模型（约 46 MB）… ${percent}%`,
+          initializing: '正在初始化 AI 去背景…',
+          inference: '正在进行 AI 去背景…',
+        },
         preparingPattern: '正在生成图案',
         autoGenerateHint: '调整参数后会自动更新画布。',
         palette: '调色盘',
@@ -293,7 +335,48 @@ const ui: Record<Language, any> = {
         toleranceHint: 'Higher tolerance removes more pixels close to the background color; lower tolerance keeps more edge detail.',
         background: 'Background',
         keepBackground: 'Keep background',
-        removeWhite: 'Remove background',
+        removeWhite: 'Classic background removal',
+        edgeFill: 'Quick background removal',
+        aiBackground: 'AI background removal',
+        aiBackgroundHint: 'First use downloads the ISNet model (about 46 MB).',
+        pixelate: 'Pixelation method',
+        legacyPixelate: 'Classic sampling',
+        pixeloe: 'PixelOE high quality',
+        colorMatch: 'Color matching',
+        perceptualMatch: 'Perceptual CIEDE2000',
+        rgbMatch: 'Classic RGB',
+        denoise: 'Denoise',
+        denoiseOff: 'Off',
+        denoiseLight: 'Light',
+        denoiseDeep: 'Deep',
+        stylize: 'Preprocessing style',
+        stylizeNone: 'None',
+        stylizeRealistic: 'Realistic enhancement',
+        stylizeAnime: 'Anime',
+        dithering: 'Dithering (experimental, discouraged for bead patterns)',
+        transparentBackground: 'Transparent background',
+        transparencyHint: 'Applies to PNG and SVG only',
+        boardPdf: 'Export A4 board PDF',
+        qualityReport: 'Generation quality report',
+        isolatedBeadRatio: 'Isolated bead ratio',
+        floatingBeads: 'Floating bead count',
+        speckleRatio: 'Rare color ratio',
+        highlightFloatingBeads: 'Highlight floating beads',
+        generationFailed: 'Could not generate this image.',
+        aiBackgroundFailed: 'AI background removal failed. You can try quick background removal.',
+        generationLayerChanged: 'The target layer changed during generation. The result was discarded.',
+        pipelineStages: {
+          decode: 'Decoding image…',
+          background: 'Removing background…',
+          denoise: 'Reducing noise…',
+          stylize: 'Applying style…',
+          pixelate: 'Pixelating image…',
+          match: 'Matching bead colors…',
+          quality: 'Checking pattern quality…',
+          download: (percent: string) => `Downloading the ISNet model (about 46 MB)… ${percent}%`,
+          initializing: 'Initializing AI background removal…',
+          inference: 'Running AI background removal…',
+        },
         preparingPattern: 'Generating pattern',
         autoGenerateHint: 'Changes update the canvas automatically.',
         palette: 'Palette',
@@ -470,14 +553,33 @@ const sizePresets = [
   { label: '156 * 156', width: 156, height: 156 },
 ];
 
-const defaultImportSettings = {
+type ImportSettings = Required<Pick<PipelineOptions,
+  'width' | 'maxColors' | 'generationStyle' | 'backgroundRemoval' | 'tolerance' | 'speckleReduction' |
+  'pixelate' | 'colorMatch' | 'denoiseLevel' | 'stylize' | 'dithering'
+>>;
+
+const defaultImportSettings: ImportSettings = {
   width: 52,
   maxColors: 24,
-  generationStyle: 'cartoon' as GenerationStyle,
-  backgroundMode: 'keep' as BackgroundMode,
+  generationStyle: 'cartoon',
+  backgroundRemoval: 'keep',
   tolerance: 32,
   speckleReduction: 0,
+  pixelate: 'legacy',
+  colorMatch: 'ciede2000',
+  denoiseLevel: 0,
+  stylize: 'none',
+  dithering: false,
 };
+
+type PrintFormat = 'png' | 'pdf' | 'svg';
+type ImportQuality = { report: QualityReport; layerId: string; cells: BeadProject['cells'] };
+
+function qualityValueStyle(check: QualityCheck): React.CSSProperties | undefined {
+  if (check.level === 'error') return { color: '#b93a32' };
+  if (check.level === 'warn') return { color: '#855700' };
+  return undefined;
+}
 
 const defaultColorId = 'mard-h7';
 const defaultRecentColorIds = ['mard-h7', 'mard-h2'];
@@ -514,6 +616,7 @@ export default function App() {
   const [language, setLanguage] = useState<Language>(() => (localStorage.getItem(languageKey) === 'en' ? 'en' : 'zh'));
   const text = ui[language];
   const [project, setProject] = useState<BeadProject>(() => loadDraft() ?? createProject());
+  const latestProjectRef = useRef(project);
   const [selectedColorId, setSelectedColorId] = useState(defaultColorId);
   const [recentColorIds, setRecentColorIds] = useState(defaultRecentColorIds);
   const [tool, setTool] = useState<ToolId>('pencil');
@@ -530,7 +633,7 @@ export default function App() {
   const [textToolSize, setTextToolSize] = useState(17);
   const [textToolSpacing, setTextToolSpacing] = useState(1);
   const [showPrintExportPanel, setShowPrintExportPanel] = useState(false);
-  const [printExportOptions, setPrintExportOptions] = useState<PrintExportOptions>({
+  const [printExportOptions, setPrintExportOptions] = useState<Omit<PrintExportOptions, 'format'> & { format: PrintFormat }>({
     format: 'png',
     exportBounds: 'pattern',
     showColorCodes: true,
@@ -562,11 +665,10 @@ export default function App() {
   const [referencePlacement, setReferencePlacement] = useState<ReferencePlacement>('below');
   const [canvasWidth, setCanvasWidth] = useState(project.width);
   const [canvasHeight, setCanvasHeight] = useState(project.height);
-  const [convertWidth, setConvertWidth] = useState(defaultImportSettings.width);
-  const [maxColors, setMaxColors] = useState(defaultImportSettings.maxColors);
-  const [generationStyle, setGenerationStyle] = useState<GenerationStyle>(defaultImportSettings.generationStyle);
-  const [backgroundMode, setBackgroundMode] = useState<BackgroundMode>(defaultImportSettings.backgroundMode);
-  const [tolerance, setTolerance] = useState(defaultImportSettings.tolerance);
+  const [importSettings, setImportSettings] = useState(defaultImportSettings);
+  const { width: convertWidth, maxColors, generationStyle, backgroundRemoval, tolerance, pixelate, colorMatch, denoiseLevel, stylize, dithering } = importSettings;
+  const [importQuality, setImportQuality] = useState<ImportQuality | null>(null);
+  const [highlightFloating, setHighlightFloating] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
   const [notice, setNotice] = useState(text.workspaceReady);
   const [floatingHelp, setFloatingHelp] = useState<FloatingHelp | null>(null);
@@ -692,6 +794,7 @@ export default function App() {
   }
 
   useEffect(() => {
+    latestProjectRef.current = project;
     saveDraft(project);
   }, [project]);
 
@@ -766,13 +869,12 @@ export default function App() {
 
   useEffect(() => {
     if (!pendingFile) return;
-    const timer = window.setTimeout(() => {
-      const shouldCommit = autoGenerateShouldCommitRef.current;
-      autoGenerateShouldCommitRef.current = false;
-      void generateFromImage({ recordHistory: shouldCommit, automatic: true });
-    }, 420);
-    return () => window.clearTimeout(timer);
-  }, [pendingFile, convertWidth, maxColors, generationStyle, backgroundMode, tolerance, paletteMode]);
+    const timer = window.setTimeout(() => void generateFromImage(), 420);
+    return () => {
+      window.clearTimeout(timer);
+      generationRequestRef.current += 1;
+    };
+  }, [pendingFile, importSettings, paletteMode]);
 
   function commitHistory() {
     setPast((items) => [...items.slice(-39), project]);
@@ -822,12 +924,23 @@ export default function App() {
     updateProject(withCells(project, cells));
   }
 
+  function setImportSetting<K extends keyof ImportSettings>(key: K, value: ImportSettings[K]) {
+    if (importSettings[key] === value) return;
+    generationRequestRef.current += 1;
+    setImportSettings((current) => ({ ...current, [key]: value }));
+  }
+
+  function clearImportResult() {
+    generationRequestRef.current += 1;
+    setIsGenerating(false);
+    setImportQuality(null);
+    setHighlightFloating(false);
+  }
+
   function resetImportSettings() {
-    setConvertWidth(defaultImportSettings.width);
-    setMaxColors(defaultImportSettings.maxColors);
-    setGenerationStyle(defaultImportSettings.generationStyle);
-    setBackgroundMode(defaultImportSettings.backgroundMode);
-    setTolerance(defaultImportSettings.tolerance);
+    clearImportResult();
+    autoGenerateShouldCommitRef.current = false;
+    setImportSettings(defaultImportSettings);
   }
 
   function resetReferenceTransform() {
@@ -1023,6 +1136,7 @@ export default function App() {
       setNotice(language === 'zh' ? '请使用 PNG、JPG、JPEG 或 WebP 图片。' : 'Use a PNG, JPG, JPEG, or WebP image.');
       return;
     }
+    clearImportResult();
     setPendingFile(file);
     setPendingImageUrl((current) => {
       if (current) URL.revokeObjectURL(current);
@@ -1053,55 +1167,67 @@ export default function App() {
     setNotice(language === 'zh' ? `${file.name} 已设为参考图。` : `${file.name} set as reference image.`);
   }
 
-  async function generateFromImage(options: { recordHistory?: boolean; automatic?: boolean } = {}) {
+  function showPipelineProgress(stage: string) {
+    const [phase, aiStage, percent] = stage.split(':');
+    if (phase === 'background-ai') {
+      if (aiStage === 'done') return;
+      setNotice(aiStage === 'download' ? text.pipelineStages.download(percent) : text.pipelineStages[aiStage]);
+      return;
+    }
+    setNotice(text.pipelineStages[phase] ?? text.preparingPattern);
+  }
+
+  async function generateFromImage() {
     if (!pendingFile) return;
-    if (activeLayer.locked) {
+    const startingProject = latestProjectRef.current;
+    const target = startingProject.layers.find((layer) => layer.id === startingProject.activeLayerId);
+    if (!target || target.locked) {
+      setIsGenerating(false);
       setNotice(text.lockedCanvasHint);
       return;
     }
-    const requestId = generationRequestRef.current + 1;
-    generationRequestRef.current = requestId;
-    const targetLayerId = activeLayer.id;
-    const sourceProject = project;
-    const sourceLayers = layers;
+    const requestId = ++generationRequestRef.current;
     setIsGenerating(true);
-    setNotice(language === 'zh' ? '正在本地更新拼豆图案...' : 'Updating bead pattern locally...');
+    setImportQuality(null);
     try {
-      const result = await imageFileToBeads(pendingFile, {
-        width: convertWidth,
-        maxColors,
+      const result = await runPipeline(pendingFile, {
+        ...importSettings,
         palette: activePalette,
-        generationStyle,
-        backgroundMode,
+        backgroundMode: 'keep',
         backgroundColor: [255, 255, 255],
-        tolerance,
-        speckleReduction: defaultImportSettings.speckleReduction,
+      }, (stage) => {
+        if (requestId === generationRequestRef.current) showPipelineProgress(stage);
       });
       if (requestId !== generationRequestRef.current) return;
-      if (options.recordHistory) commitHistory();
-      const nextWidth = Math.max(sourceProject.width, result.width);
-      const nextHeight = Math.max(sourceProject.height, result.height);
-      const nextLayers = sourceLayers.map((layer) => {
-        if (layer.id === targetLayerId) {
-          return {
-            ...layer,
-            cells: resizeCells(result.cells, result.width, result.height, nextWidth, nextHeight),
-          };
-        }
-        return {
-          ...layer,
-          cells: resizeCells(layer.cells, sourceProject.width, sourceProject.height, nextWidth, nextHeight),
-        };
+
+      // 生成中允许编辑其他图层。若目标图层已编辑、锁定或删除，丢弃过期结果。
+      const current = latestProjectRef.current;
+      const currentTarget = current.layers.find((layer) => layer.id === target.id);
+      if (!currentTarget || currentTarget.locked || currentTarget.cells !== target.cells) {
+        setNotice(text.generationLayerChanged);
+        return;
+      }
+      if (autoGenerateShouldCommitRef.current) {
+        setPast((items) => [...items.slice(-39), current]);
+        setFuture([]);
+        autoGenerateShouldCommitRef.current = false;
+      }
+      const nextWidth = Math.max(current.width, result.width);
+      const nextHeight = Math.max(current.height, result.height);
+      const cells = resizeCells(result.cells, result.width, result.height, nextWidth, nextHeight);
+      const nextLayers = current.layers.map((layer) => {
+        if (layer.id === target.id) return { ...layer, cells };
+        if (current.width === nextWidth && current.height === nextHeight) return layer;
+        return { ...layer, cells: resizeCells(layer.cells, current.width, current.height, nextWidth, nextHeight) };
       });
-      const nextProject = {
-        ...sourceProject,
+      updateProject({
+        ...current,
         width: nextWidth,
         height: nextHeight,
-        activeLayerId: targetLayerId,
         layers: nextLayers,
         cells: composeVisibleCells(nextLayers, nextWidth, nextHeight),
-      };
-      updateProject(nextProject);
+      });
+      setImportQuality({ report: result.qualityReport, layerId: target.id, cells });
       setNotice(
         language === 'zh'
           ? `${result.colorsUsed} 色 - ${result.totalBeads} 颗 - 可编辑图案已生成。`
@@ -1109,7 +1235,8 @@ export default function App() {
       );
     } catch (error) {
       if (requestId !== generationRequestRef.current) return;
-      setNotice(error instanceof Error ? error.message : 'Could not generate this image.');
+      if (language === 'zh' && error instanceof Error) setNotice(error.message);
+      else setNotice(backgroundRemoval === 'ai' ? text.aiBackgroundFailed : text.generationFailed);
     } finally {
       if (requestId === generationRequestRef.current) setIsGenerating(false);
     }
@@ -1129,6 +1256,8 @@ export default function App() {
     soloVisibilitySnapshotRef.current = null;
     commitHistory();
     setProject(normalizeProject(imported));
+    clearImportResult();
+    autoGenerateShouldCommitRef.current = false;
     setPendingFile(null);
     setPendingImageUrl((current) => {
       if (current) URL.revokeObjectURL(current);
@@ -1341,6 +1470,14 @@ export default function App() {
       cells: composeVisibleCells(displayLayers, project.width, project.height),
     };
   }, [activeLayer.id, layers, project]);
+  const reportLayer = displayProject.layers.find((layer) => layer.id === importQuality?.layerId);
+  const qualityReport = importQuality && reportLayer?.cells === importQuality.cells ? importQuality.report : null;
+  const highlightedCellIndices = useMemo(() => {
+    if (!highlightFloating || !reportLayer?.visible || !qualityReport) return isolatedCellIndices;
+    // 导入图案置于画布左上角。用画布宽度将报告坐标换算为现有高亮索引。
+    const floatingIndices = qualityReport.floatingBeads.cells.map(({ x, y }) => y * project.width + x);
+    return [...new Set([...isolatedCellIndices, ...floatingIndices])];
+  }, [highlightFloating, reportLayer?.visible, qualityReport, isolatedCellIndices, project.width]);
   const shapeLabel = {
     line: text.shapeLine,
     rectangle: text.shapeRectangle,
@@ -1362,17 +1499,20 @@ export default function App() {
     return language === 'zh' ? `拼豆图纸_${stamp}` : `Perler_Beads_${stamp}`;
   }, [language]);
 
-  function exportPrintPattern() {
-    const exportOptions = {
-      ...printExportOptions,
-      projectName: printExportOptions.projectName?.trim() || defaultPrintNickname,
+  function exportPrintPattern(format: PrintFormat | 'board-pdf') {
+    const { format: _selectedFormat, ...settings } = printExportOptions;
+    const exportOptions: PrintExportOptions = {
+      ...settings,
+      projectName: settings.projectName?.trim() || defaultPrintNickname,
       layerLabelPrefix: language === 'en' ? 'Layer' : '图层',
     };
-    if (printExportOptions.format === 'pdf') {
-      downloadPrintPdf(project, exportOptions);
-    } else {
-      downloadPrintPng(project, exportOptions);
-    }
+    const download = {
+      png: downloadPrintPng,
+      pdf: downloadPrintPdf,
+      svg: downloadPrintSvg,
+      'board-pdf': downloadBoardPdf,
+    }[format];
+    download(project, exportOptions);
     setShowPrintExportPanel(false);
   }
 
@@ -1483,11 +1623,12 @@ export default function App() {
                       <span>{text.exportFormat}</span>
                       <select
                         className="export-format-select"
-                        value={printExportOptions.format ?? 'png'}
-                        onChange={(event) => setPrintExportOptions((current) => ({ ...current, format: event.target.value as 'png' | 'pdf' }))}
+                        value={printExportOptions.format}
+                        onChange={(event) => setPrintExportOptions((current) => ({ ...current, format: event.target.value as PrintFormat }))}
                       >
                         <option value="png">PNG</option>
                         <option value="pdf">PDF</option>
+                        <option value="svg">SVG</option>
                       </select>
                     </label>
                     <label className="export-text-field">
@@ -1533,8 +1674,20 @@ export default function App() {
                         onChange={(event) => setPrintExportOptions((current) => ({ ...current, showGuideLines: event.target.checked }))}
                       />
                     </label>
-                    <button className="export-submit-button" onClick={exportPrintPattern}>
-                      {text.exportNow} {(printExportOptions.format ?? 'png').toUpperCase()}
+                    <label className="switch-row" title={text.transparencyHint}>
+                      <span>{text.transparentBackground}<br /><small>{text.transparencyHint}</small></span>
+                      <input
+                        type="checkbox"
+                        checked={printExportOptions.transparentBackground ?? false}
+                        disabled={printExportOptions.format === 'pdf'}
+                        onChange={(event) => setPrintExportOptions((current) => ({ ...current, transparentBackground: event.target.checked }))}
+                      />
+                    </label>
+                    <button className="export-submit-button" onClick={() => exportPrintPattern(printExportOptions.format)}>
+                      {text.exportNow} {printExportOptions.format.toUpperCase()}
+                    </button>
+                    <button className="export-submit-button" onClick={() => exportPrintPattern('board-pdf')}>
+                      {text.boardPdf}
                     </button>
                   </div>
                 )}
@@ -1611,6 +1764,7 @@ export default function App() {
               <span>{isGenerating ? pendingFile?.name : pendingFile ? 'PNG / JPG / WebP' : 'PNG, JPG, WebP'}</span>
             </span>
           </button>
+          {isGenerating && <small role="status">{notice}</small>}
 
           <div className="image-field-grid">
             <label className="image-number-field">
@@ -1618,7 +1772,7 @@ export default function App() {
                 {text.width}
                 <span className="help-dot image-help-dot" {...imageHelpProps(text.heightFromRatio)}>?</span>
               </span>
-              <input aria-label="Output width" type="number" min={8} max={180} value={convertWidth} onChange={(event) => setConvertWidth(Number(event.target.value))} />
+              <input aria-label={text.width} type="number" min={8} max={180} value={convertWidth} onChange={(event) => setImportSetting('width', Number(event.target.value))} />
             </label>
             <label className="image-range-field">
               <span>
@@ -1628,7 +1782,7 @@ export default function App() {
                 </span>
                 <strong>{maxColors}</strong>
               </span>
-              <input aria-label="Color limit" type="range" min={6} max={48} step={1} value={maxColors} onChange={(event) => setMaxColors(Number(event.target.value))} />
+              <input aria-label={text.colors} type="range" min={6} max={48} step={1} value={maxColors} onChange={(event) => setImportSetting('maxColors', Number(event.target.value))} />
             </label>
             <label className="image-range-field">
               <span>
@@ -1638,16 +1792,15 @@ export default function App() {
                 </span>
                 <strong>{tolerance}</strong>
               </span>
-              <input aria-label="Background tolerance" type="range" min={0} max={120} step={1} value={tolerance} onChange={(event) => setTolerance(Number(event.target.value))} />
+              <input aria-label={text.tolerance} type="range" min={0} max={120} step={1} value={tolerance} onChange={(event) => setImportSetting('tolerance', Number(event.target.value))} />
             </label>
           </div>
 
           <label className="stacked-field image-style-field">
             <span>{text.generationStyle}</span>
             <select
-              aria-label="Generation style"
               value={generationStyle}
-              onChange={(event) => setGenerationStyle(event.target.value as GenerationStyle)}
+              onChange={(event) => setImportSetting('generationStyle', event.target.value as GenerationStyle)}
             >
               <option value="cartoon">{text.generationStyleCartoon}</option>
               <option value="realistic">{text.generationStyleRealistic}</option>
@@ -1656,11 +1809,76 @@ export default function App() {
 
           <label className="stacked-field image-background-field">
             <span>{text.background}</span>
-            <select aria-label="Background handling" value={backgroundMode} onChange={(event) => setBackgroundMode(event.target.value as BackgroundMode)}>
+            <select value={backgroundRemoval} onChange={(event) => setImportSetting('backgroundRemoval', event.target.value as ImportSettings['backgroundRemoval'])}>
               <option value="keep">{text.keepBackground}</option>
               <option value="remove-white">{text.removeWhite}</option>
+              <option value="edge-fill">{text.edgeFill}</option>
+              <option value="ai" title={text.aiBackgroundHint}>{text.aiBackground}</option>
             </select>
           </label>
+          {backgroundRemoval === 'ai' && <small>{text.aiBackgroundHint}</small>}
+
+          <label className="stacked-field">
+            <span>{text.pixelate}</span>
+            <select value={pixelate} onChange={(event) => setImportSetting('pixelate', event.target.value as ImportSettings['pixelate'])}>
+              <option value="legacy">{text.legacyPixelate}</option>
+              <option value="pixeloe">{text.pixeloe}</option>
+            </select>
+          </label>
+          <label className="stacked-field">
+            <span>{text.colorMatch}</span>
+            <select value={colorMatch} onChange={(event) => setImportSetting('colorMatch', event.target.value as ImportSettings['colorMatch'])}>
+              <option value="ciede2000">{text.perceptualMatch}</option>
+              <option value="weighted-rgb">{text.rgbMatch}</option>
+            </select>
+          </label>
+          <label className="stacked-field">
+            <span>{text.denoise}</span>
+            <select value={denoiseLevel} onChange={(event) => setImportSetting('denoiseLevel', Number(event.target.value) as ImportSettings['denoiseLevel'])}>
+              <option value={0}>{text.denoiseOff}</option>
+              <option value={1}>{text.denoiseLight}</option>
+              <option value={2}>{text.denoiseDeep}</option>
+            </select>
+          </label>
+          <label className="stacked-field">
+            <span>{text.stylize}</span>
+            <select value={stylize} onChange={(event) => setImportSetting('stylize', event.target.value as ImportSettings['stylize'])}>
+              <option value="none">{text.stylizeNone}</option>
+              <option value="realistic">{text.stylizeRealistic}</option>
+              <option value="anime">{text.stylizeAnime}</option>
+            </select>
+          </label>
+          <label className="switch-row">
+            <span>{text.dithering}</span>
+            <input type="checkbox" checked={dithering} onChange={(event) => setImportSetting('dithering', event.target.checked)} />
+          </label>
+          {qualityReport && (
+            <details>
+              <summary>{text.qualityReport}</summary>
+              <div className="switch-row" style={qualityValueStyle(qualityReport.isolatedBeadRatio)}>
+                <span>{text.isolatedBeadRatio}</span>
+                <strong>{(qualityReport.isolatedBeadRatio.value * 100).toFixed(1)}%</strong>
+              </div>
+              <div className="switch-row" style={qualityValueStyle(qualityReport.floatingBeads)}>
+                <span>{text.floatingBeads}</span>
+                <strong>{qualityReport.floatingBeads.value}</strong>
+              </div>
+              <div className="switch-row" style={qualityValueStyle(qualityReport.speckleRatio)}>
+                <span>{text.speckleRatio}</span>
+                <strong>{(qualityReport.speckleRatio.value * 100).toFixed(1)}%</strong>
+              </div>
+              <div className="switch-row" style={qualityValueStyle(qualityReport.colorCount)}>
+                <span>{text.colorTypes} / {text.totalBeadsLabel}</span>
+                <strong>{qualityReport.colorCount.value} / {qualityReport.totalBeads}</strong>
+              </div>
+              {qualityReport.floatingBeads.value > 0 && (
+                <label className="switch-row">
+                  <span>{text.highlightFloatingBeads}</span>
+                  <input type="checkbox" checked={highlightFloating} onChange={(event) => setHighlightFloating(event.target.checked)} />
+                </label>
+              )}
+            </details>
+          )}
         </section>
 
         <section className="left-card reference-card">
@@ -2121,7 +2339,7 @@ export default function App() {
         project={displayProject}
         selectedColorId={selectedColorId}
         highlightedColorId={highlightedColorId}
-        highlightedCellIndices={isolatedCellIndices}
+        highlightedCellIndices={highlightedCellIndices}
         formatColorCode={displayCodeById}
         tool={tool}
         eraserSize={eraserSize}

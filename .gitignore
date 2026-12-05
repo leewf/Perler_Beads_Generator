@@ -5,6 +5,7 @@ node_modules/
 dist/
 generated/*
 !generated/.gitkeep
+public/models/
 
 # Local npm configuration and caches
 .npmrc
@@ -43,3 +44,6 @@ release-smoke*.png
 *_release_smoke.png
 *.local
 *.local.*
+
+# Agent workspace artifacts (design docs kept in repo is optional; artifacts are ephemeral)
+.agentSpace/artifacts/

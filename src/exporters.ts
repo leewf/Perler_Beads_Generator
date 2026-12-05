@@ -3,6 +3,8 @@ import type { BeadLayer, BeadProject, UsageRow } from './types';
 
 export type PrintExportOptions = {
   format?: 'png' | 'pdf';
+  transparentBackground?: boolean;
+  emptyCellStyle?: 'blank' | 'checker';
   exportBounds?: 'pattern' | 'canvas';
   showColorCodes: boolean;
   showGuideLines: boolean;
@@ -69,7 +71,15 @@ export function downloadUsageWorkbook(project: BeadProject): void {
   downloadBlob(`${safeName(project.name || '\u62fc\u8c46\u56fe\u7eb8')}-\u7528\u91cf\u6e05\u5355.xlsx`, workbook, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
 }
 
-export function downloadPrintPng(project: BeadProject, options: PrintExportOptions = { showColorCodes: true, showGuideLines: true }): void {
+const PRINT_FONT = "Arial, 'Microsoft YaHei', sans-serif";
+const WHITE = '#ffffff';
+const CHECKER_GRAY = '#eef2f6';
+const INK = '#111827';
+const DEFAULT_PRINT_OPTIONS = { showColorCodes: true, showGuideLines: true };
+const A4_RASTER_WIDTH = 2480;
+const A4_RASTER_HEIGHT = 3508;
+
+export function downloadPrintPng(project: BeadProject, options: PrintExportOptions = DEFAULT_PRINT_OPTIONS): void {
   printLayerProjects(project, options).forEach((item) => {
     const layerOptions = { ...options, layerName: item.layerName };
     const canvas = renderPrintCanvas(item.project, layerOptions);
@@ -80,93 +90,226 @@ export function downloadPrintPng(project: BeadProject, options: PrintExportOptio
   });
 }
 
-export function downloadPrintPdf(project: BeadProject, options: PrintExportOptions = { showColorCodes: true, showGuideLines: true }): void {
+export function downloadPrintPdf(project: BeadProject, options: PrintExportOptions = DEFAULT_PRINT_OPTIONS): void {
   printLayerProjects(project, options).forEach((item) => {
-    const layerOptions = { ...options, layerName: item.layerName };
+    const layerOptions = { ...options, layerName: item.layerName, transparentBackground: false };
     const canvas = renderPrintCanvas(item.project, layerOptions);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.98);
-    const jpegBytes = dataUrlToBytes(dataUrl);
+    const jpegBytes = canvasJpegBytes(canvas);
     const pdf = createSingleImagePdf(jpegBytes, canvas.width, canvas.height, PRINT_EXPORT_PPI);
     downloadBlob(`${printFileName(layerOptions)}.pdf`, pdf, 'application/pdf');
   });
 }
 
-function renderPrintCanvas(project: BeadProject, options: PrintExportOptions): HTMLCanvasElement {
-  const printProject = options.exportBounds === 'canvas' ? project : cropProjectToPattern(project);
-  const usage = summarizeProjectUsage(printProject);
-  const cellSize = printProject.width > 100 || printProject.height > 100 ? 18 : printProject.width > 72 || printProject.height > 72 ? 20 : 24;
+export function downloadPrintSvg(project: BeadProject, options: PrintExportOptions = DEFAULT_PRINT_OPTIONS): void {
+  printLayerProjects(project, options).forEach((item) => {
+    const layerOptions = { ...options, layerName: item.layerName };
+    const svg = renderPrintSVG(item.project, layerOptions);
+    downloadBlob(`${printFileName(layerOptions)}.svg`, svg, 'image/svg+xml;charset=utf-8');
+  });
+}
+
+export function downloadBoardPdf(project: BeadProject, options: PrintExportOptions = DEFAULT_PRINT_OPTIONS): void {
+  const boardWidth = resolveBoardSize(project.boardSettings?.boardWidth);
+  const boardHeight = resolveBoardSize(project.boardSettings?.boardHeight);
+  const columns = Math.ceil(project.width / boardWidth);
+  const rows = Math.ceil(project.height / boardHeight);
+  if (columns <= 0 || rows <= 0) return;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = A4_RASTER_WIDTH;
+  canvas.height = A4_RASTER_HEIGHT;
+  const surface = canvasSurface(canvasContext(canvas));
+  const pageOptions = { ...options, projectName: options.projectName?.trim() || project.name };
+  // 复用一张画布，仅保留已编码的 JPEG，避免分板多时同时占用多张大画布。
+  const pages = Array.from({ length: columns * rows }, (_, index) => {
+    const row = Math.floor(index / columns);
+    const column = index % columns;
+    const x = column * boardWidth;
+    const y = row * boardHeight;
+    const width = Math.min(boardWidth, project.width - x);
+    const height = Math.min(boardHeight, project.height - y);
+    drawBoardPage(surface, project, pageOptions, { row, column, x, y, width, height }, columns * rows);
+    return { jpegBytes: canvasJpegBytes(canvas), width: canvas.width, height: canvas.height };
+  });
+  downloadBlob(`${printFileName(pageOptions)}-A4.pdf`, createMultiPagePdf(pages), 'application/pdf');
+}
+
+type Rect = { x: number; y: number; width: number; height: number };
+type Stroke = { color: string; width: number; dash?: number[] };
+type Segment = [x1: number, y1: number, x2: number, y2: number];
+type TextStyle = {
+  size: number;
+  fill: string;
+  align?: 'left' | 'center' | 'right';
+  bold?: boolean;
+  italic?: boolean;
+  maxWidth?: number;
+};
+type PrintSurface = {
+  rect(rect: Rect, fill: string, stroke?: Stroke, radius?: number): void;
+  text(text: string, x: number, y: number, style: TextStyle): void;
+  lines(segments: Segment[], stroke: Stroke): void;
+  checker(rect: Rect): void;
+};
+type PrintGrid = Rect & { columns: number; rows: number; cellSize: number; labelBand: number };
+type BoardTile = Rect & { row: number; column: number };
+type PrintUsage = ReturnType<typeof summarizeProjectUsage>;
+
+function printLayout(project: BeadProject, options: PrintExportOptions) {
+  const pattern = options.exportBounds === 'canvas' ? project : cropProjectToPattern(project);
+  const usage = summarizeProjectUsage(pattern);
+  const longestSide = Math.max(pattern.width, pattern.height);
+  const cellSize = longestSide > 100 ? 18 : longestSide > 72 ? 20 : 24;
   const margin = 34;
   const headerHeight = 54;
   const labelBand = 24;
-  const gridWidth = printProject.width * cellSize;
-  const gridHeight = printProject.height * cellSize;
+  const grid = makeGrid(margin + labelBand, margin + headerHeight + labelBand, pattern.width, pattern.height, cellSize, labelBand);
   const chipWidth = 92;
   const chipHeight = 30;
   const chipGap = 8;
-  const contentWidth = labelBand + gridWidth + labelBand;
+  const contentWidth = labelBand + grid.width + labelBand;
   const chipsPerRow = Math.max(1, Math.floor(contentWidth / (chipWidth + chipGap)));
   const legendRows = Math.max(1, Math.ceil(usage.length / chipsPerRow));
   const legendHeight = legendRows * (chipHeight + chipGap) + 6;
+  const legendTop = grid.y + grid.height + labelBand + 24;
   const width = margin * 2 + contentWidth;
-  const height = margin + headerHeight + labelBand + gridHeight + labelBand + 24 + legendHeight + margin;
-  const scale = resolvePrintScale(width, height);
+  const height = legendTop + legendHeight + margin;
+  return { pattern, usage, grid, margin, headerHeight, chipWidth, chipHeight, chipGap, chipsPerRow, legendTop, width, height };
+}
+
+function makeGrid(x: number, y: number, columns: number, rows: number, cellSize: number, labelBand: number): PrintGrid {
+  return { x, y, width: columns * cellSize, height: rows * cellSize, columns, rows, cellSize, labelBand };
+}
+
+export function renderPrintCanvas(project: BeadProject, options: PrintExportOptions): HTMLCanvasElement {
+  const layout = printLayout(project, options);
+  const scale = resolvePrintScale(layout.width, layout.height);
   const canvas = document.createElement('canvas');
-  canvas.width = Math.ceil(width * scale);
-  canvas.height = Math.ceil(height * scale);
-  const context = canvas.getContext('2d');
-  if (!context) throw new Error('Canvas is not available.');
+  canvas.width = Math.ceil(layout.width * scale);
+  canvas.height = Math.ceil(layout.height * scale);
+  const context = canvasContext(canvas);
   context.scale(scale, scale);
-  context.fillStyle = '#ffffff';
-  context.fillRect(0, 0, width, height);
-
-  const gridLeft = margin + labelBand;
-  const gridTop = margin + headerHeight + labelBand;
-  const displayName = printDisplayName(options);
-  const title = `${displayName} [${printProject.width}x${printProject.height}/${printProject.activeBrand}/${usage.length}\u8272/\u5171${usage.reduce((sum, row) => sum + row.count, 0)}\u9897]`;
-  context.fillStyle = '#111827';
-  context.font = '700 26px Arial, "Microsoft YaHei", sans-serif';
-  context.textAlign = 'left';
-  context.textBaseline = 'middle';
-  context.fillText(title, margin, margin + 16);
-  context.fillStyle = '#6b7280';
-  context.font = '12px Arial, "Microsoft YaHei", sans-serif';
-  context.fillText('Perler Beads Generator', margin, margin + 40);
-  if (options.authorName?.trim()) {
-    context.textAlign = 'right';
-    context.fillStyle = '#4b5563';
-    context.font = 'italic 700 18px Arial, "Microsoft YaHei", sans-serif';
-    context.fillText(`Design by ${options.authorName.trim()}`, width - margin, margin + 28);
-  }
-
-  drawCoordinateBands(context, printProject, gridLeft, gridTop, labelBand, cellSize);
-
-  for (let y = 0; y < printProject.height; y += 1) {
-    for (let x = 0; x < printProject.width; x += 1) {
-      const left = gridLeft + x * cellSize;
-      const top = gridTop + y * cellSize;
-      const color = getColor(printProject.cells[y * printProject.width + x]);
-      context.fillStyle = color?.hex ?? '#ffffff';
-      context.fillRect(left, top, cellSize, cellSize);
-      if (options.showColorCodes && color && cellSize >= 18) {
-        context.fillStyle = luminance(color.rgb) < 130 ? '#ffffff' : '#111827';
-        context.font = `700 ${Math.max(8, Math.floor(cellSize * 0.38))}px Arial, sans-serif`;
-        context.textAlign = 'center';
-        context.textBaseline = 'middle';
-        context.fillText(color.primaryCode, left + cellSize / 2, top + cellSize / 2 + 0.4);
-      }
-      context.strokeStyle = 'rgba(107, 114, 128, 0.46)';
-      context.lineWidth = 0.55;
-      context.strokeRect(left, top, cellSize, cellSize);
-    }
-  }
-
-  if (options.showGuideLines) {
-    drawPrintGuideLines(context, printProject, gridLeft, gridTop, cellSize);
-  }
-  drawOuterGridFrame(context, gridLeft, gridTop, gridWidth, gridHeight);
-  drawUsageLegend(context, usage, margin + labelBand, gridTop + gridHeight + labelBand + 24, contentWidth, chipWidth, chipHeight, chipGap);
-
+  drawPrintLayout(canvasSurface(context), layout, options);
   return canvas;
+}
+
+export function renderPrintSVG(project: BeadProject, options: PrintExportOptions): string {
+  const layout = printLayout(project, options);
+  if (layout.pattern.width > 150 || layout.pattern.height > 150) {
+    console.warn(`SVG 图纸尺寸为 ${layout.pattern.width}×${layout.pattern.height} 格，导出文件可能较大。`);
+  }
+  const surface = svgSurface(layout.width, layout.height);
+  drawPrintLayout(surface, layout, options);
+  return surface.finish();
+}
+
+function canvasContext(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
+  const context = canvas.getContext('2d');
+  if (!context) throw new Error('无法创建导出画布的 2D 上下文。');
+  return context;
+}
+
+function canvasSurface(context: CanvasRenderingContext2D): PrintSurface {
+  return {
+    rect({ x, y, width, height }, fill, stroke, radius) {
+      context.fillStyle = fill;
+      if (radius) {
+        roundRect(context, x, y, width, height, radius);
+        if (fill !== 'none') context.fill();
+      } else if (fill !== 'none') {
+        context.fillRect(x, y, width, height);
+      }
+      if (!stroke) return;
+      context.strokeStyle = stroke.color;
+      context.lineWidth = stroke.width;
+      if (radius) context.stroke();
+      else context.strokeRect(x, y, width, height);
+    },
+    text(text, x, y, { size, fill, align = 'left', bold, italic, maxWidth }) {
+      context.fillStyle = fill;
+      context.font = `${italic ? 'italic ' : ''}${bold ? '700 ' : ''}${size}px ${PRINT_FONT}`;
+      context.textAlign = align;
+      context.textBaseline = 'middle';
+      if (maxWidth === undefined) context.fillText(text, x, y);
+      else context.fillText(text, x, y, maxWidth);
+    },
+    lines(segments, stroke) {
+      if (segments.length === 0) return;
+      context.strokeStyle = stroke.color;
+      context.lineWidth = stroke.width;
+      context.setLineDash(stroke.dash ?? []);
+      context.beginPath();
+      segments.forEach(([x1, y1, x2, y2]) => {
+        context.moveTo(x1, y1);
+        context.lineTo(x2, y2);
+      });
+      context.stroke();
+      context.setLineDash([]);
+    },
+    checker({ x, y, width, height }) {
+      const halfWidth = width / 2;
+      const halfHeight = height / 2;
+      context.fillStyle = WHITE;
+      context.fillRect(x, y, width, height);
+      context.fillStyle = CHECKER_GRAY;
+      context.fillRect(x + halfWidth, y, halfWidth, halfHeight);
+      context.fillRect(x, y + halfHeight, halfWidth, halfHeight);
+    },
+  };
+}
+
+function svgSurface(width: number, height: number): PrintSurface & { finish(): string } {
+  const nodes = [`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" font-family="${PRINT_FONT}">`];
+  // 棋盘格按格复用同一个矢量图案。空白模式不生成空格节点。
+  const checkerCells: string[] = [];
+  let checkerOrigin: Rect | undefined;
+  let checkerNodeIndex = -1;
+  const paint = (attribute: 'fill' | 'stroke', color: string) => {
+    const rgba = /^rgba\((.+),\s*([\d.]+)\)$/.exec(color);
+    if (!rgba) return `${attribute}="${escapeXml(color)}"`;
+    return `${attribute}="rgb(${rgba[1]})" ${attribute}-opacity="${rgba[2]}"`;
+  };
+  const style = (stroke: Stroke) => `${paint('stroke', stroke.color)} stroke-width="${stroke.width}"`;
+  const rectPath = ({ x, y, width: w, height: h }: Rect) => `M${x} ${y}h${w}v${h}h${-w}Z`;
+  return {
+    rect({ x, y, width: w, height: h }, fill, stroke, radius) {
+      const outline = stroke ? ` ${style(stroke)}` : '';
+      const corners = radius ? ` rx="${radius}"` : '';
+      nodes.push(`<rect x="${x}" y="${y}" width="${w}" height="${h}" ${paint('fill', fill)}${outline}${corners}/>`);
+    },
+    text(text, x, y, { size, fill, align = 'left', bold, italic }) {
+      const anchor = { left: 'start', center: 'middle', right: 'end' }[align];
+      const weight = bold ? ' font-weight="700"' : '';
+      const slant = italic ? ' font-style="italic"' : '';
+      const validText = text.replace(/[^\u0009\u000a\u000d\u0020-\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]/gu, '');
+      nodes.push(`<text x="${x}" y="${y}" text-anchor="${anchor}" dominant-baseline="central" font-size="${size}" ${paint('fill', fill)}${weight}${slant}>${escapeXml(validText)}</text>`);
+    },
+    lines(segments, stroke) {
+      if (segments.length === 0) return;
+      const path = segments.map(([x1, y1, x2, y2]) => `M${x1} ${y1}L${x2} ${y2}`).join('');
+      const dash = stroke.dash ? ` stroke-dasharray="${stroke.dash.join(' ')}"` : '';
+      nodes.push(`<path d="${path}" fill="none" ${style(stroke)}${dash}/>`);
+    },
+    checker(cell) {
+      if (!checkerOrigin) {
+        checkerOrigin = cell;
+        checkerNodeIndex = nodes.length;
+        nodes.push('');
+      }
+      checkerCells.push(rectPath(cell));
+    },
+    finish() {
+      if (checkerOrigin) {
+        const { x, y, width: w, height: h } = checkerOrigin;
+        nodes[checkerNodeIndex] = [
+          `<defs><pattern id="empty-cell" x="${x}" y="${y}" width="${w}" height="${h}" patternUnits="userSpaceOnUse" viewBox="0 0 2 2">`,
+          `<path d="M0 0H2V2H0Z" fill="${WHITE}"/><path d="M1 0H2V1H1ZM0 1H1V2H0Z" fill="${CHECKER_GRAY}"/>`,
+          `</pattern></defs><path d="${checkerCells.join('')}" fill="url(#empty-cell)"/>`,
+        ].join('');
+      }
+      return `${nodes.join('')}</svg>`;
+    },
+  };
 }
 
 function resolvePrintScale(width: number, height: number): number {
@@ -174,82 +317,111 @@ function resolvePrintScale(width: number, height: number): number {
   return Math.max(2, Math.min(PRINT_EXPORT_SCALE, sideLimit));
 }
 
-function drawCoordinateBands(
-  context: CanvasRenderingContext2D,
-  project: BeadProject,
-  gridLeft: number,
-  gridTop: number,
-  labelBand: number,
-  cellSize: number,
-): void {
-  context.save();
-  context.fillStyle = '#eef2f6';
-  context.strokeStyle = '#d1d8e0';
-  context.lineWidth = 0.7;
-  context.font = `700 ${Math.max(9, Math.min(12, cellSize * 0.44))}px Arial, sans-serif`;
-  context.textAlign = 'center';
-  context.textBaseline = 'middle';
-
-  for (let x = 0; x < project.width; x += 1) {
-    const left = gridLeft + x * cellSize;
-    const label = String(x + 1);
-    context.fillRect(left, gridTop - labelBand, cellSize, labelBand);
-    context.strokeRect(left, gridTop - labelBand, cellSize, labelBand);
-    context.fillRect(left, gridTop + project.height * cellSize, cellSize, labelBand);
-    context.strokeRect(left, gridTop + project.height * cellSize, cellSize, labelBand);
-    context.fillStyle = '#374151';
-    context.fillText(label, left + cellSize / 2, gridTop - labelBand / 2);
-    context.fillText(label, left + cellSize / 2, gridTop + project.height * cellSize + labelBand / 2);
-    context.fillStyle = '#eef2f6';
+function drawPrintLayout(surface: PrintSurface, layout: ReturnType<typeof printLayout>, options: PrintExportOptions): void {
+  const { pattern, usage, grid, margin, headerHeight, width, height } = layout;
+  if (options.transparentBackground) {
+    surface.rect({ x: 0, y: margin, width, height: headerHeight }, 'rgba(255,255,255,0.85)');
+  } else {
+    surface.rect({ x: 0, y: 0, width, height }, WHITE);
+  }
+  const beads = usage.reduce((sum, row) => sum + row.count, 0);
+  const title = `${printDisplayName(options)} [${pattern.width}x${pattern.height}/${pattern.activeBrand}/${usage.length}色/共${beads}颗]`;
+  surface.text(title, margin, margin + 16, { size: 26, fill: INK, bold: true });
+  surface.text('Perler Beads Generator', margin, margin + 40, { size: 12, fill: '#6b7280' });
+  const author = options.authorName?.trim();
+  if (author) {
+    surface.text(`Design by ${author}`, width - margin, margin + 28, { size: 18, fill: '#4b5563', align: 'right', bold: true, italic: true });
   }
 
-  for (let y = 0; y < project.height; y += 1) {
-    const top = gridTop + y * cellSize;
-    const label = String(y + 1);
-    context.fillRect(gridLeft - labelBand, top, labelBand, cellSize);
-    context.strokeRect(gridLeft - labelBand, top, labelBand, cellSize);
-    context.fillRect(gridLeft + project.width * cellSize, top, labelBand, cellSize);
-    context.strokeRect(gridLeft + project.width * cellSize, top, labelBand, cellSize);
-    context.fillStyle = '#374151';
-    context.fillText(label, gridLeft - labelBand / 2, top + cellSize / 2);
-    context.fillText(label, gridLeft + project.width * cellSize + labelBand / 2, top + cellSize / 2);
-    context.fillStyle = '#eef2f6';
+  drawCoordinateBands(surface, grid);
+  drawCells(surface, pattern, grid, options);
+  drawGridLines(surface, grid);
+  if (options.showGuideLines) drawPrintGuideLines(surface, pattern, grid);
+  drawOuterGridFrame(surface, grid);
+  drawUsageLegend(surface, layout, options.transparentBackground === true);
+}
+
+function drawCoordinateBands(surface: PrintSurface, grid: PrintGrid): void {
+  const { x, y, width, height, columns, rows, labelBand, cellSize } = grid;
+  const size = Math.max(9, Math.min(labelBand / 2, cellSize * 0.44));
+  const style: TextStyle = { size, fill: '#374151', bold: true, align: 'center' };
+  for (let column = 0; column < columns; column += 1) {
+    const left = x + column * cellSize;
+    drawCoordinate(surface, { x: left, y: y - labelBand, width: cellSize, height: labelBand }, column + 1, style);
+    drawCoordinate(surface, { x: left, y: y + height, width: cellSize, height: labelBand }, column + 1, style);
   }
-  context.restore();
+  for (let row = 0; row < rows; row += 1) {
+    const top = y + row * cellSize;
+    drawCoordinate(surface, { x: x - labelBand, y: top, width: labelBand, height: cellSize }, row + 1, style);
+    drawCoordinate(surface, { x: x + width, y: top, width: labelBand, height: cellSize }, row + 1, style);
+  }
 }
 
-function drawPrintGuideLines(
-  context: CanvasRenderingContext2D,
+function drawCoordinate(surface: PrintSurface, rect: Rect, label: number, style: TextStyle): void {
+  surface.rect(rect, '#eef2f6', { color: '#d1d8e0', width: 0.7 });
+  surface.text(String(label), rect.x + rect.width / 2, rect.y + rect.height / 2, style);
+}
+
+function drawCells(
+  surface: PrintSurface,
   project: BeadProject,
-  gridLeft: number,
-  gridTop: number,
-  cellSize: number,
+  grid: PrintGrid,
+  options: PrintExportOptions,
+  sourceX = 0,
+  sourceY = 0,
 ): void {
-  context.save();
-  context.strokeStyle = 'rgba(224, 82, 91, 0.68)';
-  context.lineWidth = 1.35;
-  guideLineEdges(project.width, project.boardSettings.boardWidth).forEach((x, index) => {
-    context.setLineDash(index % 2 === 0 ? [] : [3, 4]);
-    const left = gridLeft + x * cellSize;
-    context.beginPath();
-    context.moveTo(left, gridTop);
-    context.lineTo(left, gridTop + project.height * cellSize);
-    context.stroke();
-  });
-  guideLineEdges(project.height, project.boardSettings.boardHeight).forEach((y, index) => {
-    context.setLineDash(index % 2 === 0 ? [] : [3, 4]);
-    const top = gridTop + y * cellSize;
-    context.beginPath();
-    context.moveTo(gridLeft, top);
-    context.lineTo(gridLeft + project.width * cellSize, top);
-    context.stroke();
-  });
-  context.restore();
+  for (let row = 0; row < grid.rows; row += 1) {
+    for (let column = 0; column < grid.columns; column += 1) {
+      const color = getColor(project.cells[(sourceY + row) * project.width + sourceX + column]);
+      const { cellSize } = grid;
+      const cell = { x: grid.x + column * cellSize, y: grid.y + row * cellSize, width: cellSize, height: cellSize };
+      paintCell(surface, cell, color, options);
+    }
+  }
 }
 
-function guideLineEdges(totalCells: number, boardCells: number): number[] {
+function paintCell(surface: PrintSurface, rect: Rect, color: ReturnType<typeof getColor>, options: PrintExportOptions): void {
+  if (color || !options.transparentBackground) surface.rect(rect, color?.hex ?? WHITE);
+  else if (options.emptyCellStyle === 'checker') surface.checker(rect);
+  if (!color || !options.showColorCodes) return;
+  const size = Math.min(48, Math.max(8, Math.floor(rect.width * 0.38)));
+  const fill = luminance(color.rgb) < 130 ? WHITE : INK;
+  surface.text(color.primaryCode, rect.x + rect.width / 2, rect.y + rect.height / 2 + 0.4, { size, fill, align: 'center', bold: true });
+}
+
+function gridSegments(grid: PrintGrid, axis: 'column' | 'row', edges: number[]): Segment[] {
+  const { x, y, width, height, cellSize } = grid;
+  return edges.map((edge) => {
+    const offset = edge * cellSize;
+    return axis === 'column' ? [x + offset, y, x + offset, y + height] : [x, y + offset, x + width, y + offset];
+  });
+}
+
+function drawGridLines(surface: PrintSurface, grid: PrintGrid, width = 0.55): void {
+  const columns = Array.from({ length: Math.max(0, grid.columns - 1) }, (_, index) => index + 1);
+  const rows = Array.from({ length: Math.max(0, grid.rows - 1) }, (_, index) => index + 1);
+  const segments = [...gridSegments(grid, 'column', columns), ...gridSegments(grid, 'row', rows)];
+  surface.lines(segments, { color: 'rgba(107, 114, 128, 0.46)', width });
+}
+
+function drawPrintGuideLines(surface: PrintSurface, project: BeadProject, grid: PrintGrid): void {
+  const columns = guideLineEdges(grid.columns, resolveBoardSize(project.boardSettings?.boardWidth));
+  const rows = guideLineEdges(grid.rows, resolveBoardSize(project.boardSettings?.boardHeight));
+  const solid: Segment[] = [];
+  const dashed: Segment[] = [];
+  const collect = (segments: Segment[]) => segments.forEach((segment, index) => (index % 2 ? dashed : solid).push(segment));
+  collect(gridSegments(grid, 'column', columns));
+  collect(gridSegments(grid, 'row', rows));
+  surface.lines(solid, { color: 'rgba(224, 82, 91, 0.68)', width: 1.35 });
+  surface.lines(dashed, { color: 'rgba(224, 82, 91, 0.68)', width: 1.35, dash: [3, 4] });
+}
+
+function resolveBoardSize(size: number | null | undefined): number {
+  return typeof size === 'number' && Number.isFinite(size) && size >= 1 ? Math.floor(size) : 29;
+}
+
+function guideLineEdges(totalCells: number, boardSize: number): number[] {
   const edges = new Set<number>();
-  const boardSize = Math.max(1, boardCells);
   for (let boardStart = 0; boardStart < totalCells; boardStart += boardSize) {
     const segmentLength = Math.min(boardSize, totalCells - boardStart);
     for (let offset = 1; offset < segmentLength; offset += 5) {
@@ -257,55 +429,62 @@ function guideLineEdges(totalCells: number, boardCells: number): number[] {
     }
     if (segmentLength > 1) edges.add(boardStart + segmentLength - 1);
   }
-  return [...edges].filter((value) => value > 0 && value < totalCells).sort((a, b) => a - b);
+  return [...edges].sort((a, b) => a - b);
 }
 
-function drawOuterGridFrame(context: CanvasRenderingContext2D, left: number, top: number, width: number, height: number): void {
-  context.save();
-  context.strokeStyle = '#111827';
-  context.lineWidth = 1.4;
-  context.strokeRect(left, top, width, height);
-  context.restore();
+function drawOuterGridFrame(surface: PrintSurface, rect: Rect, width = 1.4): void {
+  surface.rect(rect, 'none', { color: INK, width });
 }
 
-function drawUsageLegend(
-  context: CanvasRenderingContext2D,
-  usage: Array<{ color: NonNullable<ReturnType<typeof getColor>>; count: number }>,
-  left: number,
-  top: number,
-  width: number,
-  chipWidth: number,
-  chipHeight: number,
-  chipGap: number,
-): void {
-  context.save();
-  const chipsPerRow = Math.max(1, Math.floor(width / (chipWidth + chipGap)));
+function drawUsageLegend(surface: PrintSurface, layout: ReturnType<typeof printLayout>, transparent: boolean): void {
+  const { usage, grid, legendTop, chipWidth, chipHeight, chipGap, chipsPerRow } = layout;
   usage.forEach((row, index) => {
-    const column = index % chipsPerRow;
-    const rowIndex = Math.floor(index / chipsPerRow);
-    const chipLeft = left + column * (chipWidth + chipGap);
-    const chipTop = top + rowIndex * (chipHeight + chipGap);
-    context.fillStyle = '#ffffff';
-    context.strokeStyle = '#cbd5e1';
-    context.lineWidth = 1;
-    roundRect(context, chipLeft, chipTop, chipWidth, chipHeight, 5);
-    context.fill();
-    context.stroke();
-    context.fillStyle = row.color.hex;
-    roundRect(context, chipLeft + 4, chipTop + 4, 34, chipHeight - 8, 4);
-    context.fill();
-    context.strokeStyle = 'rgba(17, 24, 39, 0.22)';
-    context.stroke();
-    context.fillStyle = luminance(row.color.rgb) < 130 ? '#ffffff' : '#111827';
-    context.font = '700 12px Arial, sans-serif';
-    context.textAlign = 'center';
-    context.fillText(row.color.primaryCode, chipLeft + 21, chipTop + chipHeight / 2 + 0.5);
-    context.fillStyle = '#111827';
-    context.font = '700 14px Arial, sans-serif';
-    context.textAlign = 'right';
-    context.fillText(String(row.count), chipLeft + chipWidth - 8, chipTop + chipHeight / 2 + 0.5);
+    const x = grid.x + index % chipsPerRow * (chipWidth + chipGap);
+    const y = legendTop + Math.floor(index / chipsPerRow) * (chipHeight + chipGap);
+    const chipFill = transparent ? 'rgba(255,255,255,0.85)' : WHITE;
+    surface.rect({ x, y, width: chipWidth, height: chipHeight }, chipFill, { color: '#cbd5e1', width: 1 }, 5);
+    surface.rect({ x: x + 4, y: y + 4, width: 34, height: chipHeight - 8 }, row.color.hex, { color: 'rgba(17, 24, 39, 0.22)', width: 1 }, 4);
+    const textY = y + chipHeight / 2 + 0.5;
+    const fill = luminance(row.color.rgb) < 130 ? WHITE : INK;
+    surface.text(row.color.primaryCode, x + 21, textY, { size: 12, fill, align: 'center', bold: true });
+    surface.text(String(row.count), x + chipWidth - 8, textY, { size: 14, fill: INK, align: 'right', bold: true });
   });
-  context.restore();
+}
+
+function drawBoardPage(surface: PrintSurface, project: BeadProject, options: PrintExportOptions, tile: BoardTile, total: number): void {
+  const margin = 120;
+  const labelBand = 72;
+  const gridTop = 320;
+  const rightOverlap = Math.min(2, project.width - tile.x - tile.width);
+  const bottomOverlap = Math.min(2, project.height - tile.y - tile.height);
+  const columns = tile.width + rightOverlap;
+  const rows = tile.height + bottomOverlap;
+  const availableWidth = A4_RASTER_WIDTH - 2 * (margin + labelBand);
+  const availableHeight = A4_RASTER_HEIGHT - gridTop - margin - labelBand;
+  const cellSize = Math.min(availableWidth / columns, availableHeight / rows);
+  const grid = makeGrid((A4_RASTER_WIDTH - columns * cellSize) / 2, gridTop, columns, rows, cellSize, labelBand);
+
+  surface.rect({ x: 0, y: 0, width: A4_RASTER_WIDTH, height: A4_RASTER_HEIGHT }, WHITE);
+  surface.text(printDisplayName(options), margin, 125, { size: 76, fill: INK, bold: true, maxWidth: A4_RASTER_WIDTH - 2 * margin });
+  const coverage = `全局列 ${tile.x + 1}–${tile.x + tile.width}，行 ${tile.y + 1}–${tile.y + tile.height}`;
+  surface.text(`${tile.row + 1}行${tile.column + 1}列/共${total}板　${coverage}`, margin, 235, { size: 44, fill: '#374151', bold: true });
+
+  const cellOptions = { ...options, transparentBackground: false };
+  drawCoordinateBands(surface, grid);
+  drawCells(surface, project, grid, cellOptions, tile.x, tile.y);
+  drawBoardOverlap(surface, grid, tile, rightOverlap, bottomOverlap);
+  drawGridLines(surface, grid, 2);
+  drawOuterGridFrame(surface, grid, 2);
+  drawOuterGridFrame(surface, { x: grid.x, y: grid.y, width: tile.width * cellSize, height: tile.height * cellSize }, 4);
+}
+
+function drawBoardOverlap(surface: PrintSurface, grid: PrintGrid, tile: BoardTile, right: number, bottom: number): void {
+  const { x, y, height, cellSize } = grid;
+  const tileWidth = tile.width * cellSize;
+  const tint = 'rgba(107,114,128,0.35)';
+  // 右侧覆盖到最底部，下侧只覆盖主板宽度，交角不会叠加两次灰色。
+  if (right > 0) surface.rect({ x: x + tileWidth, y, width: right * cellSize, height }, tint);
+  if (bottom > 0) surface.rect({ x, y: y + tile.height * cellSize, width: tileWidth, height: bottom * cellSize }, tint);
 }
 
 function summarizeProjectUsage(project: BeadProject): Array<{ color: NonNullable<ReturnType<typeof getColor>>; count: number }> {
@@ -591,14 +770,20 @@ function escapeXml(value: string): string {
 }
 
 function cropProjectToPattern(project: BeadProject): BeadProject {
-  const occupied = project.cells.flatMap((colorId, index) => (colorId ? [index] : []));
-  if (occupied.length === 0) return project;
-  const xs = occupied.map((index) => index % project.width);
-  const ys = occupied.map((index) => Math.floor(index / project.width));
-  const minX = Math.min(...xs);
-  const maxX = Math.max(...xs);
-  const minY = Math.min(...ys);
-  const maxY = Math.max(...ys);
+  let minX = project.width;
+  let minY = project.height;
+  let maxX = -1;
+  let maxY = -1;
+  project.cells.forEach((colorId, index) => {
+    if (!colorId) return;
+    const x = index % project.width;
+    const y = Math.floor(index / project.width);
+    minX = Math.min(minX, x);
+    minY = Math.min(minY, y);
+    maxX = Math.max(maxX, x);
+    maxY = Math.max(maxY, y);
+  });
+  if (maxX < 0 || maxY < 0) return project;
   const sourceWidth = maxX - minX + 1;
   const sourceHeight = maxY - minY + 1;
   const width = sourceWidth + 2;
@@ -614,11 +799,6 @@ function cropProjectToPattern(project: BeadProject): BeadProject {
     width,
     height,
     cells,
-    boardSettings: {
-      ...project.boardSettings,
-      boardWidth: project.boardSettings.boardWidth,
-      boardHeight: project.boardSettings.boardHeight,
-    },
   };
 }
 
@@ -675,8 +855,10 @@ function defaultPrintName(): string {
   return `\u62fc\u8c46\u56fe\u7eb8_${stamp}`;
 }
 
-function dataUrlToBytes(dataUrl: string): Uint8Array {
-  const base64 = dataUrl.split(',')[1] ?? '';
+function canvasJpegBytes(canvas: HTMLCanvasElement): Uint8Array {
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.98);
+  const [mime, base64] = dataUrl.split(',', 2);
+  if (mime !== 'data:image/jpeg;base64' || !base64) throw new Error('导出画布无法编码为 JPEG。');
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index += 1) {
@@ -685,7 +867,22 @@ function dataUrlToBytes(dataUrl: string): Uint8Array {
   return bytes;
 }
 
+type PdfImage = { jpegBytes: Uint8Array; width: number; height: number };
+type PdfPageSize = { width: number; height: number };
+
 function createSingleImagePdf(jpegBytes: Uint8Array, imageWidth: number, imageHeight: number, ppi: number): Blob {
+  const width = Math.max(480, (imageWidth / ppi) * 72);
+  const height = width * (imageHeight / imageWidth);
+  return createImagePdf([{ jpegBytes, width: imageWidth, height: imageHeight }], { width, height });
+}
+
+export function createMultiPagePdf(pages: PdfImage[]): Blob {
+  const pointsPerMillimeter = 72 / 25.4;
+  return createImagePdf(pages, { width: 210 * pointsPerMillimeter, height: 297 * pointsPerMillimeter });
+}
+
+function createImagePdf(pages: PdfImage[], size: PdfPageSize): Blob {
+  if (pages.length === 0) throw new Error('PDF 至少需要一页图纸。');
   const encoder = new TextEncoder();
   const parts: BlobPart[] = [];
   const offsets: number[] = [];
@@ -706,27 +903,40 @@ function createSingleImagePdf(jpegBytes: Uint8Array, imageWidth: number, imageHe
     pushText('\nendobj\n');
   };
 
-  const pageWidth = Math.max(480, (imageWidth / ppi) * 72);
-  const pageHeight = pageWidth * (imageHeight / imageWidth);
-  const content = `q\n${pageWidth.toFixed(2)} 0 0 ${pageHeight.toFixed(2)} 0 0 cm\n/Im0 Do\nQ`;
+  const pageWidth = size.width.toFixed(2);
+  const pageHeight = size.height.toFixed(2);
+  const content = encoder.encode(`q\n${pageWidth} 0 0 ${pageHeight} 0 0 cm\n/Im0 Do\nQ`);
+  const kids = pages.map((_, index) => `${3 + 3 * index} 0 R`).join(' ');
 
   pushText('%PDF-1.4\n');
+  pushBytes(Uint8Array.of(0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a));
   object(1, ['<< /Type /Catalog /Pages 2 0 R >>']);
-  object(2, ['<< /Type /Pages /Kids [3 0 R] /Count 1 >>']);
-  object(3, [`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWidth.toFixed(2)} ${pageHeight.toFixed(2)}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>`]);
-  object(4, [
-    `<< /Type /XObject /Subtype /Image /Width ${imageWidth} /Height ${imageHeight} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes.length} >>\nstream\n`,
-    jpegBytes,
-    '\nendstream',
-  ]);
-  object(5, [`<< /Length ${encoder.encode(content).length} >>\nstream\n${content}\nendstream`]);
+  object(2, [`<< /Type /Pages /Kids [${kids}] /Count ${pages.length} >>`]);
+  pages.forEach(({ jpegBytes, width, height }, index) => {
+    // 每页依次分配 Page、图像和内容流三个对象。/Im0 仅在本页资源字典中生效。
+    const pageId = 3 + 3 * index;
+    const imageId = pageId + 1;
+    const contentId = pageId + 2;
+    object(pageId, [
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWidth} ${pageHeight}] `,
+      `/Resources << /XObject << /Im0 ${imageId} 0 R >> >> /Contents ${contentId} 0 R >>`,
+    ]);
+    object(imageId, [
+      `<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes.length} >>\nstream\n`,
+      jpegBytes,
+      '\nendstream',
+    ]);
+    object(contentId, [`<< /Length ${content.length} >>\nstream\n`, content, '\nendstream']);
+  });
 
+  // xref 和 startxref 均采用从文件头起算的字节偏移，包括二进制 JPEG。
   const xrefStart = length;
-  pushText('xref\n0 6\n0000000000 65535 f \n');
-  for (let id = 1; id <= 5; id += 1) {
+  const objectCount = offsets.length;
+  pushText(`xref\n0 ${objectCount}\n0000000000 65535 f \n`);
+  for (let id = 1; id < objectCount; id += 1) {
     pushText(`${String(offsets[id]).padStart(10, '0')} 00000 n \n`);
   }
-  pushText(`trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`);
+  pushText(`trailer\n<< /Size ${objectCount} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`);
   return new Blob(parts, { type: 'application/pdf' });
 }
 

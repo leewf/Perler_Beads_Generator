@@ -1,4 +1,7 @@
-import { colorDistance, nearestPaletteColor, palette } from './palette';
+import { deltaE2000 } from './colorScience';
+import { colorDistance, nearestPaletteColor, nearestPaletteColorLab, palette } from './palette';
+import { fileToPixelImage } from './pipeline/pixels';
+import type { PixelImage } from './pipeline/pixels';
 import type { ConvertOptions, ConvertResult, GenerationStyle, PaletteColor } from './types';
 
 type StyleProfile = {
@@ -16,6 +19,16 @@ type SampledCell = {
   average: [number, number, number] | null;
   backgroundShare: number;
 };
+
+type MatchColor = (rgb: [number, number, number]) => PaletteColor;
+type MeasureColorDistance = (from: PaletteColor, to: PaletteColor) => number;
+
+const diffusionWeights = [[1, 0, 7], [-1, 1, 3], [0, 1, 5], [1, 1, 1]] as const;
+// 在四张 eval 样图上用 52/104 格、两种风格、降噪 2 且关闭抖动比较三套阈值。
+// 复杂背景上，基准 8/10/12 分别得到 241/221/209 个孤立豆、74/69/68 个悬浮豆。
+// 取有效降噪 3 档的基准 ΔE00 10。相比 12，复杂背景四组的色数合计多 5、悬浮豆多 1。
+// 各档仍按稀有色、饱和度和亮度规则调整实际判断阈值。
+const labSimilarityThresholds = [0, 4, 7, 10, 12];
 
 const styleProfiles: Record<GenerationStyle, StyleProfile> = {
   cartoon: {
@@ -39,51 +52,85 @@ const styleProfiles: Record<GenerationStyle, StyleProfile> = {
 };
 
 export async function imageFileToBeads(file: File, options: ConvertOptions): Promise<ConvertResult> {
-  const image = await loadImage(file);
-  const width = Math.max(1, Math.round(options.width));
-  const height = Math.max(1, Math.round((image.naturalHeight / image.naturalWidth) * width));
-  const sourceWidth = Math.max(1, image.naturalWidth);
-  const sourceHeight = Math.max(1, image.naturalHeight);
-  const canvas = document.createElement('canvas');
-  canvas.width = sourceWidth;
-  canvas.height = sourceHeight;
-  const context = canvas.getContext('2d', { willReadFrequently: true });
-  if (!context) throw new Error('Canvas is not available.');
-  context.imageSmoothingEnabled = true;
-  context.drawImage(image, 0, 0, sourceWidth, sourceHeight);
-  const data = context.getImageData(0, 0, sourceWidth, sourceHeight).data;
-  const activePalette = options.palette ?? palette;
+  const image = await fileToPixelImage(file);
+  return imageDataToBeads(image, options);
+}
+
+export function imageDataToBeads(image: PixelImage, options: ConvertOptions, inputMode: 'sample' | 'grid' = 'sample'): ConvertResult {
+  const { width: sourceWidth, height: sourceHeight, data } = image;
+  if (!Number.isSafeInteger(sourceWidth) || !Number.isSafeInteger(sourceHeight) || sourceWidth <= 0 || sourceHeight <= 0) {
+    throw new RangeError('图像宽高必须为正整数。');
+  }
+  if (data.length !== sourceWidth * sourceHeight * 4) {
+    throw new RangeError('RGBA 像素数据长度必须与图像宽高匹配。');
+  }
+  const fromGrid = inputMode === 'grid';
+  const width = fromGrid ? sourceWidth : Math.max(1, Math.round(options.width));
+  const height = fromGrid ? sourceHeight : Math.max(1, Math.round((sourceHeight / sourceWidth) * width));
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height)) {
+    throw new RangeError('目标图纸宽高超出有效范围。');
+  }
+  const activePalette = options.palette?.length ? options.palette : palette;
+  const useLab = options.colorMatch !== 'weighted-rgb';
+  const nearest = useLab ? nearestPaletteColorLab : nearestPaletteColor;
+  // 候选色排序沿用原有业务权重，Lab 色差乘 8 后代入原有距离尺度。
+  const candidateDistance: MeasureColorDistance = useLab
+    ? (from, to) => 8 * deltaE2000(from.lab, to.lab)
+    : (from, to) => colorDistance(from.rgb, to.rgb);
   const profile = styleProfiles[options.generationStyle ?? 'cartoon'];
   const requestedSpeckleStrength = options.speckleReduction ?? 0;
   const speckleStrength = requestedSpeckleStrength > 0 ? clampStrength(requestedSpeckleStrength + profile.postStrengthBias) : 0;
-  const backgroundColor = estimateBackgroundColor(data, sourceWidth, sourceHeight);
-  const sampledCells = sampleGridCells(data, sourceWidth, sourceHeight, width, height, options, backgroundColor, profile, speckleStrength);
-  const ranked = rankPaletteColors(sampledCells, options, activePalette, profile);
-  const candidates = selectCandidateColors(ranked, Math.max(2, options.maxColors), activePalette, speckleStrength, profile);
-  const cells = sampledCells.map((cell) => chooseCellColor(cell, candidates, profile));
+  const backgroundColor = options.backgroundMode === 'keep'
+    ? options.backgroundColor
+    : estimateBackgroundColor(data, sourceWidth, sourceHeight);
+  const sampledCells = fromGrid
+    ? readPixelGrid(data, options, backgroundColor)
+    : sampleGridCells(data, sourceWidth, sourceHeight, width, height, options, backgroundColor, profile, speckleStrength);
+  const rankMatch = cacheSampleMatches(activePalette, nearest);
+  const ranked = rankPaletteColors(sampledCells, options, activePalette, profile, rankMatch);
+  const candidates = selectCandidateColors(ranked, Math.max(2, options.maxColors), activePalette, speckleStrength, profile, candidateDistance);
+  const match = cacheSampleMatches(candidates, nearest);
+  const cells = options.dithering
+    ? matchDitheredCells(sampledCells, width, height, profile, (rgb) => nearest(rgb, candidates))
+    : fromGrid
+      ? sampledCells.map((cell) => {
+          const rgb = occupiedAverage(cell, profile);
+          return rgb ? match(rgb).id : null;
+        })
+      : matchSampledCells(sampledCells, profile, match);
 
-  const mergedCells = mergeSimilarColors(cells, speckleStrength, candidates);
-  const compactCells = reduceTinyRegions(mergedCells, width, height, speckleStrength, candidates);
-  const reducedCells = reduceSpeckles(compactCells, width, height, speckleStrength, candidates);
+  const mergedCells = mergeSimilarColors(cells, speckleStrength, candidates, useLab);
+  const compactCells = reduceTinyRegions(mergedCells, width, height, speckleStrength, candidates, useLab);
+  const reducedCells = reduceSpeckles(compactCells, width, height, speckleStrength, candidates, useLab);
   const colorsUsed = new Set(reducedCells.filter(Boolean)).size;
   const totalBeads = reducedCells.filter(Boolean).length;
   return { width, height, cells: reducedCells, colorsUsed, totalBeads };
 }
 
-function loadImage(file: File): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const image = new Image();
-    const url = URL.createObjectURL(file);
-    image.onload = () => {
-      URL.revokeObjectURL(url);
-      resolve(image);
-    };
-    image.onerror = () => {
-      URL.revokeObjectURL(url);
-      reject(new Error('Could not load this image.'));
-    };
-    image.src = url;
-  });
+/** 将旧边框色判定写入 alpha，让后续预处理仍使用原图判定的背景。 */
+export function maskLegacyBackground(image: PixelImage, options: ConvertOptions): PixelImage {
+  const { width, height } = image;
+  const data = image.data.slice();
+  const background = estimateBackgroundColor(data, width, height);
+  for (let i = 0; i < data.length; i += 4) {
+    if (isBackgroundSample(data[i + 3], [data[i], data[i + 1], data[i + 2]], options, background)) {
+      data[i + 3] = 0;
+    }
+  }
+  return { width, height, data };
+}
+
+function readPixelGrid(data: Uint8ClampedArray, options: ConvertOptions, background: [number, number, number]): SampledCell[] {
+  const cells: SampledCell[] = [];
+  for (let i = 0; i < data.length; i += 4) {
+    const rgb: [number, number, number] = [data[i], data[i + 1], data[i + 2]];
+    const alpha = data[i + 3];
+    // PixelOE 的 alpha 表示格内覆盖率，按旧采样的背景占比阈值判断是否留空。
+    cells.push(isBackgroundSample(alpha, rgb, options, background)
+      ? { samples: [], average: null, backgroundShare: 1 }
+      : { samples: [rgb], average: rgb, backgroundShare: 1 - alpha / 255 });
+  }
+  return cells;
 }
 
 function sampleGridCells(
@@ -145,11 +192,26 @@ function sampleGridCells(
   return cells;
 }
 
+function cacheSampleMatches(candidates: PaletteColor[], nearest: typeof nearestPaletteColor): MatchColor {
+  // 采样与格平均色是整数 RGB。不同阶段的候选集合不同，各自缓存匹配结果。
+  const cache = new Map<number, PaletteColor>();
+  return (rgb) => {
+    const [r, g, b] = rgb;
+    const key = (r << 16) | (g << 8) | b;
+    const cached = cache.get(key);
+    if (cached) return cached;
+    const matched = nearest(rgb, candidates);
+    cache.set(key, matched);
+    return matched;
+  };
+}
+
 function rankPaletteColors(
   sampledCells: SampledCell[],
   options: ConvertOptions,
   activePalette: PaletteColor[],
   profile: StyleProfile,
+  matchColor: MatchColor,
 ): Array<{ color: PaletteColor; count: number; score: number }> {
   const counts = new Map<string, { color: PaletteColor; count: number }>();
   let total = 0;
@@ -157,7 +219,7 @@ function rankPaletteColors(
     if (cell.backgroundShare >= profile.backgroundThreshold || cell.samples.length === 0) return;
     cell.samples.forEach((rgb) => {
       total += 1;
-      const color = nearestPaletteColor(rgb, activePalette);
+      const color = matchColor(rgb);
       const bucket = counts.get(color.id) ?? { color, count: 0 };
       bucket.count += 1;
       counts.set(color.id, bucket);
@@ -189,6 +251,7 @@ function selectCandidateColors(
   activePalette: PaletteColor[],
   strength: number,
   profile: StyleProfile,
+  measureDistance: MeasureColorDistance,
 ): PaletteColor[] {
   const level = Math.max(0, Math.min(4, Math.round(strength)));
   const selected: PaletteColor[] = [];
@@ -199,7 +262,7 @@ function selectCandidateColors(
       const chroma = colorChroma(color.rgb);
       const baseThreshold = luminance(color.rgb) < 48 || chroma > 58 ? 18 : 34;
       const threshold = (baseThreshold + level * (chroma > 58 ? 3 : 7)) * profile.candidateDistanceFactor;
-      const nearestDistance = Math.min(...selected.map((item) => colorDistance(color.rgb, item.rgb)));
+      const nearestDistance = Math.min(...selected.map((item) => measureDistance(color, item)));
       if (nearestDistance < threshold) return false;
     }
     selected.push(color);
@@ -213,7 +276,7 @@ function selectCandidateColors(
         .filter((entry) => !selectedIds.has(entry.color.id))
         .map((entry) => ({
           entry,
-          diversityScore: candidateDiversityScore(entry, selected),
+          diversityScore: candidateDiversityScore(entry, selected, measureDistance),
         }))
         .sort((a, b) => b.diversityScore - a.diversityScore);
       const added = choices.some((choice) => add(choice.entry.color));
@@ -231,19 +294,19 @@ function selectCandidateColors(
     .filter((entry) => isFeatureColor(entry.color, entry.count, ranked))
     .map((entry) => ({
       entry,
-      featureScore: featureColorScore(entry, selected),
+      featureScore: featureColorScore(entry, selected, measureDistance),
     }))
     .sort((a, b) => b.featureScore - a.featureScore);
 
   featureCandidates.forEach((choice) => {
     if (selected.length < maxColors && selected.filter((color) => isFeaturePaletteColor(color)).length < protectedFeatureSlots) {
-      add(choice.entry.color, shouldAllowFeatureSimilarity(choice.entry.color, selected));
+      add(choice.entry.color, shouldAllowFeatureSimilarity(choice.entry.color, selected, measureDistance));
     }
   });
 
   ranked
     .filter((entry) => isFeaturePaletteColor(entry.color))
-    .forEach((entry) => add(entry.color, shouldAllowFeatureSimilarity(entry.color, selected)));
+    .forEach((entry) => add(entry.color, shouldAllowFeatureSimilarity(entry.color, selected, measureDistance)));
   chooseDiverseUntil(Math.ceil(maxColors * profile.candidateTargetRatio));
   ranked.forEach((entry) => add(entry.color));
   if (profile.useAverageFallback || selected.length < Math.min(6, maxColors)) {
@@ -272,9 +335,13 @@ function isFeaturePaletteColor(color: PaletteColor): boolean {
   return colorChroma(color.rgb) > 48 || luminance(color.rgb) < 45;
 }
 
-function shouldAllowFeatureSimilarity(color: PaletteColor, selected: PaletteColor[]): boolean {
+function shouldAllowFeatureSimilarity(
+  color: PaletteColor,
+  selected: PaletteColor[],
+  measureDistance: MeasureColorDistance,
+): boolean {
   if (selected.length === 0) return false;
-  const nearestDistance = Math.min(...selected.map((item) => colorDistance(color.rgb, item.rgb)));
+  const nearestDistance = Math.min(...selected.map((item) => measureDistance(color, item)));
   const chroma = colorChroma(color.rgb);
   return chroma > 68 && nearestDistance > 14;
 }
@@ -282,10 +349,11 @@ function shouldAllowFeatureSimilarity(color: PaletteColor, selected: PaletteColo
 function featureColorScore(
   entry: { color: PaletteColor; count: number; score: number },
   selected: PaletteColor[],
+  measureDistance: MeasureColorDistance,
 ): number {
   const chroma = colorChroma(entry.color.rgb);
   const lightness = luminance(entry.color.rgb);
-  const selectedDistance = selected.length > 0 ? Math.min(...selected.map((color) => colorDistance(entry.color.rgb, color.rgb))) : 90;
+  const selectedDistance = selected.length > 0 ? Math.min(...selected.map((color) => measureDistance(entry.color, color))) : 90;
   const saturationBoost = 1 + Math.min(3.2, chroma / 34);
   const contrastBoost = lightness < 42 ? 1.8 : 1;
   const differenceBoost = Math.max(0.8, Math.min(4.5, selectedDistance / 22));
@@ -295,9 +363,10 @@ function featureColorScore(
 function candidateDiversityScore(
   entry: { color: PaletteColor; count: number; score: number },
   selected: PaletteColor[],
+  measureDistance: MeasureColorDistance,
 ): number {
   if (selected.length === 0) return entry.score;
-  const distance = Math.min(...selected.map((color) => colorDistance(entry.color.rgb, color.rgb)));
+  const distance = Math.min(...selected.map((color) => measureDistance(entry.color, color)));
   const chroma = colorChroma(entry.color.rgb);
   const lightness = luminance(entry.color.rgb);
   const distinctBoost = Math.max(0.35, Math.min(5.4, (distance / 26) ** 1.55));
@@ -306,11 +375,21 @@ function candidateDiversityScore(
   return countSignal * distinctBoost * featureBoost;
 }
 
-function chooseCellColor(cell: SampledCell, candidates: PaletteColor[], profile: StyleProfile): string | null {
-  if (cell.backgroundShare >= profile.backgroundThreshold || cell.samples.length === 0) return null;
+function occupiedAverage(cell: SampledCell | undefined, profile: StyleProfile): SampledCell['average'] {
+  if (!cell || cell.backgroundShare >= profile.backgroundThreshold) return null;
+  return cell.average;
+}
+
+function matchSampledCells(cells: SampledCell[], profile: StyleProfile, matchColor: MatchColor): Array<string | null> {
+  return cells.map((cell) => chooseCellColor(cell, profile, matchColor));
+}
+
+function chooseCellColor(cell: SampledCell, profile: StyleProfile, matchColor: MatchColor): string | null {
+  const average = occupiedAverage(cell, profile);
+  if (!average) return null;
   const counts = new Map<string, { color: PaletteColor; count: number }>();
   cell.samples.forEach((rgb) => {
-    const color = nearestPaletteColor(rgb, candidates);
+    const color = matchColor(rgb);
     const bucket = counts.get(color.id) ?? { color, count: 0 };
     bucket.count += 1;
     counts.set(color.id, bucket);
@@ -319,10 +398,51 @@ function chooseCellColor(cell: SampledCell, candidates: PaletteColor[], profile:
   const primary = ranked[0];
   if (!primary) return null;
   const primaryShare = primary.count / cell.samples.length;
-  if (primaryShare >= profile.dominanceThreshold || !profile.useAverageFallback || !cell.average) {
+  if (primaryShare >= profile.dominanceThreshold || !profile.useAverageFallback) {
     return primary.color.id;
   }
-  return nearestPaletteColor(cell.average, candidates).id;
+  return matchColor(average).id;
+}
+
+function matchDitheredCells(
+  cells: SampledCell[],
+  width: number,
+  height: number,
+  profile: StyleProfile,
+  matchColor: MatchColor,
+): Array<string | null> {
+  const averages = cells.map((cell) => occupiedAverage(cell, profile)?.slice() ?? null);
+  return averages.map((average, index) => {
+    if (!average) return null;
+    // 在格平均色上保留小数误差，匹配时才限制到 sRGB 的有效区间。
+    const adjusted: [number, number, number] = [
+      clampChannel(average[0]), clampChannel(average[1]), clampChannel(average[2]),
+    ];
+    const matched = matchColor(adjusted);
+    const redError = adjusted[0] - matched.rgb[0];
+    const greenError = adjusted[1] - matched.rgb[1];
+    const blueError = adjusted[2] - matched.rgb[2];
+    if (redError === 0 && greenError === 0 && blueError === 0) return matched.id;
+
+    const x = index % width;
+    const y = Math.floor(index / width);
+    diffusionWeights.forEach(([dx, dy, weight]) => {
+      const nx = x + dx;
+      const ny = y + dy;
+      if (nx < 0 || nx >= width || ny >= height) return;
+      const neighbor = averages[ny * width + nx];
+      if (!neighbor) return;
+      const ratio = weight / 16;
+      neighbor[0] += redError * ratio;
+      neighbor[1] += greenError * ratio;
+      neighbor[2] += blueError * ratio;
+    });
+    return matched.id;
+  });
+}
+
+function clampChannel(value: number): number {
+  return Math.max(0, Math.min(255, value));
 }
 
 function reduceSpeckles(
@@ -331,6 +451,7 @@ function reduceSpeckles(
   height: number,
   strength: number,
   candidates: PaletteColor[],
+  useLab: boolean,
 ): Array<string | null> {
   const iterations = Math.max(0, Math.min(4, Math.round(strength)));
   if (iterations === 0) return cells;
@@ -348,7 +469,7 @@ function reduceSpeckles(
         const sameCount = neighbors.filter((item) => item === colorId).length;
         const majority = majorityColor(neighbors);
         if (!majority.colorId) continue;
-        if (!areSimilarColors(colorMap.get(colorId), colorMap.get(majority.colorId), strength, false)) continue;
+        if (!areSimilarColors(colorMap.get(colorId), colorMap.get(majority.colorId), strength, false, useLab)) continue;
         const requiredMajority = iterations >= 4 ? (pass === 0 ? 3 : 4) : pass === 0 ? 4 : 5;
         const sameLimit = iterations >= 4 ? (pass === 0 ? 2 : 1) : pass === 0 ? 1 : 0;
         if (sameCount <= sameLimit && majority.count >= requiredMajority) {
@@ -366,6 +487,7 @@ function reduceTinyRegions(
   height: number,
   strength: number,
   candidates: PaletteColor[],
+  useLab: boolean,
 ): Array<string | null> {
   const level = Math.max(0, Math.min(4, Math.round(strength)));
   const maxRegionSize = [0, 1, 2, 5, 9][level];
@@ -414,7 +536,7 @@ function reduceTinyRegions(
     const replacement = [...borderCounts.entries()]
       .sort((a, b) => b[1] - a[1])
       .find(([neighborColorId]) =>
-        areSimilarColors(colorMap.get(colorId), colorMap.get(neighborColorId), strength, true),
+        areSimilarColors(colorMap.get(colorId), colorMap.get(neighborColorId), strength, true, useLab),
       )?.[0];
     if (!replacement) continue;
     region.forEach((index) => {
@@ -429,6 +551,7 @@ function mergeSimilarColors(
   cells: Array<string | null>,
   strength: number,
   candidates: PaletteColor[],
+  useLab: boolean,
 ): Array<string | null> {
   const level = Math.max(0, Math.min(4, Math.round(strength)));
   if (level === 0) return cells;
@@ -450,7 +573,7 @@ function mergeSimilarColors(
   rows.forEach((row, index) => {
     const rare = row.count <= Math.max(3, total * (0.006 + level * 0.003));
     const target = rows.slice(0, index).find((candidate) =>
-      areSimilarColors(row.color, candidate.color, level, rare),
+      areSimilarColors(row.color, candidate.color, level, rare, useLab),
     );
     if (target) replacements.set(row.colorId, replacements.get(target.colorId) ?? target.colorId);
   });
@@ -464,16 +587,17 @@ function areSimilarColors(
   to: PaletteColor | undefined,
   strength: number,
   rare: boolean,
+  useLab: boolean,
 ): boolean {
   if (!from || !to || from.id === to.id) return false;
-  const level = Math.max(0, Math.min(4, Math.round(strength)));
-  const baseThreshold = [0, 26, 42, 62, 84][level];
+  const level = clampStrength(strength);
+  const baseThreshold = useLab ? labSimilarityThresholds[level] : [0, 26, 42, 62, 84][level];
   if (baseThreshold <= 0) return false;
   const fromChroma = colorChroma(from.rgb);
   const toChroma = colorChroma(to.rgb);
   const fromLuminance = luminance(from.rgb);
   const toLuminance = luminance(to.rgb);
-  const distance = colorDistance(from.rgb, to.rgb);
+  const distance = useLab ? deltaE2000(from.lab, to.lab) : colorDistance(from.rgb, to.rgb);
   const saturationMismatch = Math.abs(fromChroma - toChroma);
   const luminanceMismatch = Math.abs(fromLuminance - toLuminance);
   const bothDark = fromLuminance < 84 && toLuminance < 84;

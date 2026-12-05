@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ISNet 去背景验收</title>
+  <link rel="icon" href="data:,">
+  <style>
+    body { font: 16px system-ui, sans-serif; background: #f5f7fa; color: #17273a; margin: 0; }
+    main { max-width: 1000px; margin: auto; padding: 2rem 1rem; }
+    h1 { margin-top: 0; }
+    form { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
+    button { font: inherit; padding: .5rem 1rem; cursor: pointer; }
+    #status { min-height: 1.5em; }
+    #status[data-error] { color: #a12525; }
+    section { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: 1rem; }
+    figure { background: white; border: 1px solid #d5dce4; border-radius: .5rem; margin: 0; padding: .8rem; }
+    figcaption { margin-bottom: .6rem; font-weight: 650; }
+    canvas { max-width: 100%; height: auto; display: block; margin: auto; background-color: #fff; background-image: conic-gradient(#dbe2eb 25%, #fff 0 50%, #dbe2eb 0 75%, #fff 0); background-size: 20px 20px; }
+    [hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>ISNet 去背景验收</h1>
+    <form>
+      <label for="image">选择图片</label>
+      <input id="image" type="file" accept="image/*" required>
+      <button type="submit">运行 AI 去背景</button>
+    </form>
+    <p id="status" role="status">首次运行会加载约 45.9 MB 的本站模型。</p>
+    <progress id="progress" max="100" hidden></progress>
+    <section aria-label="去背景前后对比">
+      <figure><figcaption>原图</figcaption><canvas id="original" hidden></canvas></figure>
+      <figure><figcaption>去背景结果</figcaption><canvas id="result" hidden></canvas></figure>
+    </section>
+  </main>
+  <script type="module">
+    const form = document.querySelector('form');
+    const input = document.querySelector('#image');
+    const button = form.querySelector('button');
+    const status = document.querySelector('#status');
+    const progress = document.querySelector('#progress');
+    const original = document.querySelector('#original');
+    const result = document.querySelector('#result');
+    const labels = { download: '加载模型', initializing: '初始化后端', inference: '本地推理', done: '生成蒙版' };
+    const providerNames = { webgpu: 'WebGPU', wasm: 'WASM SIMD' };
+
+    function draw(canvas, pixels) {
+      canvas.width = pixels.width;
+      canvas.height = pixels.height;
+      canvas.getContext('2d').putImageData(new ImageData(pixels.data, pixels.width, pixels.height), 0, 0);
+      canvas.hidden = false;
+    }
+
+    // 源码页和构建产物中的副本均可通过静态 HTTP 服务访问。
+    async function loadModules() {
+      const built = '../../src/pipeline/';
+      const fromRepository = '../../generated/dist/src/pipeline/';
+      for (const root of [built, fromRepository]) {
+        try {
+          const [{ fileToPixelImage }, { removeBackgroundAI }] = await Promise.all([
+            import(`${root}pixels.js`),
+            import(`${root}aiBgRemoval.js`),
+          ]);
+          return { fileToPixelImage, removeBackgroundAI };
+        } catch (error) {
+          if (root === fromRepository) throw new Error('无法加载构建产物，请先运行 npm run build，并使用 HTTP 静态服务打开。', { cause: error });
+        }
+      }
+    }
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const file = input.files[0];
+      if (!file) return;
+      input.disabled = button.disabled = true;
+      original.hidden = result.hidden = true;
+      status.removeAttribute('data-error');
+      status.textContent = '正在读取图片…';
+      progress.hidden = true;
+      try {
+        const { fileToPixelImage, removeBackgroundAI } = await loadModules();
+        const pixels = await fileToPixelImage(file);
+        draw(original, pixels);
+        const start = performance.now();
+        let backend;
+        const output = await removeBackgroundAI(pixels, (stage, percent, provider) => {
+          if (provider) backend = provider;
+          progress.hidden = stage !== 'download';
+          progress.value = percent;
+          const label = provider ? `（${providerNames[provider]}）` : '';
+          status.textContent = stage === 'download' ? `${labels[stage]} ${percent}%` : `${labels[stage]}${label}…`;
+        });
+        draw(result, output);
+        const ms = (performance.now() - start).toFixed(0);
+        status.textContent = `完成，耗时 ${ms} ms，执行后端 ${providerNames[backend] || '未知'}。`;
+      } catch (error) {
+        status.setAttribute('data-error', '');
+        status.textContent = error.message;
+      } finally {
+        progress.hidden = true;
+        input.disabled = button.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
