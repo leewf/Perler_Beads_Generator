@@ -88,7 +88,8 @@ export function imageDataToBeads(image: PixelImage, options: ConvertOptions, inp
     : sampleGridCells(data, sourceWidth, sourceHeight, width, height, options, backgroundColor, profile, speckleStrength);
   const rankMatch = cacheSampleMatches(activePalette, nearest);
   const ranked = rankPaletteColors(sampledCells, options, activePalette, profile, rankMatch);
-  const candidates = selectCandidateColors(ranked, Math.max(2, options.maxColors), activePalette, speckleStrength, profile, candidateDistance);
+  const candidateLimit = options.maxColors === 1 ? 1 : Math.max(2, options.maxColors);
+  const candidates = selectCandidateColors(ranked, candidateLimit, activePalette, speckleStrength, profile, candidateDistance);
   const match = cacheSampleMatches(candidates, nearest);
   const cells = options.dithering
     ? matchDitheredCells(sampledCells, width, height, profile, (rgb) => nearest(rgb, candidates))

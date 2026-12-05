@@ -16,6 +16,11 @@ export interface PipelineOptions extends ConvertOptions {
 }
 
 type Progress = (stage: string) => void;
+type PipelineRuntime = {
+  removeBackgroundAI?: typeof removeBackgroundAI;
+  onBackground?: (image: PixelImage) => void;
+  onProcessed?: (image: PixelImage) => void;
+};
 type PipelineResult = ConvertResult & { qualityReport: QualityReport };
 export type ProcessingOptions = Pick<PipelineOptions, 'width' | 'pixelate' | 'denoiseLevel' | 'stylize'>;
 export type ProcessingResponse =
@@ -37,8 +42,13 @@ export async function runPipeline(file: File, options: PipelineOptions, onProgre
   return runPipelineOnImage(image, options, onProgress);
 }
 
-/** 转换已解码 RGBA。AI 去背景需要浏览器 Worker，其余模式也支持 Node。 */
-export async function runPipelineOnImage(source: PixelImage, options: PipelineOptions, onProgress?: Progress): Promise<PipelineResult> {
+/** 转换已解码 RGBA。Node 可注入与浏览器 Worker 使用同一模型的运行时。 */
+export async function runPipelineOnImage(
+  source: PixelImage,
+  options: PipelineOptions,
+  onProgress?: Progress,
+  runtime: PipelineRuntime = {},
+): Promise<PipelineResult> {
   if (!source || !Number.isSafeInteger(source.width) || !Number.isSafeInteger(source.height) || source.width < 1 || source.height < 1) {
     throw new RangeError('图像宽高必须为正整数。');
   }
@@ -59,8 +69,13 @@ export async function runPipelineOnImage(source: PixelImage, options: PipelineOp
   const background = options.backgroundRemoval ?? options.backgroundMode;
   const legacyBackground = background === 'remove-white' && !needsProcessing ? 'remove-white' : 'keep';
 
-  let image = await prepareBackground(source, options, background, needsProcessing, onProgress);
+  let image = await prepareBackground(source, options, background, needsProcessing, runtime.removeBackgroundAI ?? removeBackgroundAI, onProgress);
+  if (runtime.onBackground && background && background !== 'keep') {
+    // 经典去背景在格级采样内完成，这里额外导出同一规则生成的像素蒙版供预览。
+    runtime.onBackground(legacyBackground === 'remove-white' ? maskLegacyBackground(image, { ...options, backgroundMode: legacyBackground }) : image);
+  }
   if (needsProcessing) image = await processImage(image, processing, onProgress);
+  runtime.onProcessed?.(image);
 
   await announce('match', onProgress);
   // PixelOE 输出已是目标宽×高。每个 RGBA 对应一格，只复用色卡匹配、可选抖动和格级整理。
@@ -76,11 +91,12 @@ async function prepareBackground(
   options: PipelineOptions,
   background: PipelineOptions['backgroundRemoval'],
   needsProcessing: boolean,
+  removeAi: typeof removeBackgroundAI,
   onProgress?: Progress,
 ): Promise<PixelImage> {
   if (background === 'ai') {
     await announce('background', onProgress);
-    return removeBackgroundAI(image, (stage, percent) => onProgress?.(`background-ai:${stage}:${Math.round(percent)}`));
+    return removeAi(image, (stage, percent) => onProgress?.(`background-ai:${stage}:${Math.round(percent)}`));
   }
   if (background === 'edge-fill') {
     await announce('background', onProgress);

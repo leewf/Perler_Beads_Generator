@@ -6,6 +6,7 @@ dist/
 generated/*
 !generated/.gitkeep
 public/models/
+.agent-pattern-data/
 
 # Local npm configuration and caches
 .npmrc

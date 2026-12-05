@@ -63,6 +63,27 @@ npm run build
 generated/dist/
 ```
 
+## Agent 服务与 CLI
+
+服务端需要 Node.js 22.13 或更新版本。网页仍可独立静态部署。Agent 服务默认监听 `127.0.0.1:8787`，首次在本机运行时，在仓库目录执行以下命令。
+
+```powershell
+$env:ONNXRUNTIME_NODE_INSTALL = 'skip'
+npm ci
+node scripts/download-model.cjs
+npm run build
+npm run agent:serve
+```
+
+`ONNXRUNTIME_NODE_INSTALL=skip` 保留包内 CPU 运行时，并跳过额外的加速组件。ISNet 模型用于 AI 去背景。只使用保留背景或快速去背景时，可以跳过模型下载。远程部署时，配置 `BEADS_DATA_DIR` 存放持久化数据，并通过 HTTPS 反代访问服务。服务端和 CLI 用环境变量 `BEADS_API_TOKEN` 配置访问凭据。需要单独限制视觉审查权限时，配置 `BEADS_REVIEW_TOKEN`。服务按单个工作区运行，这两种令牌区分操作角色。客户端通过 `BEADS_API_URL` 指定服务地址。Linux 部署可安装 Noto CJK 字体，或通过 `BEADS_CJK_FONT` 指定已有的中文字体文件。
+
+```powershell
+$env:BEADS_API_URL = 'http://127.0.0.1:8787'
+npm run agent -- generate docs/realistic-source.jpg
+```
+
+生成命令会返回任务 ID。CLI 的 `status` 返回任务状态、版本号和预览清单。Agent 用 `download` 把预览读入本地，再通过 `preview-edit` 检查换色、修格和轮廓修改前后的差异，通过 `apply-edit` 保存选中的候选。`review` 提交同一版本的视觉审查，导出配置以创建任务时的配置为准。遇到主体缺损或抠图残留，可以清理局部问题，或用 `regenerate` 改参数生成独立候选。通过后，用 `export` 获取制品清单，再用 `download` 校验文件并写入指定目录。多文件下载中断后，可用同一清单和目录重跑，CLI 会复用已校验的文件。地址过期时，重新生成对应的清单再续跑。使用 `npm run agent -- --help` 查看命令，或直接执行 `node scripts/beads-cli.cjs` 取得适合脚本处理的纯 JSON 输出。
+
 ## GitHub Pages 部署
 
 项目已包含 GitHub Pages 自动部署工作流：

@@ -8,10 +8,15 @@
     "dev": "npm run build && node scripts/dev-server.cjs",
     "build": "tsc && node scripts/clean-dist.cjs && tsc -p tsconfig.build.json && node scripts/post-build.cjs && node scripts/write-html.cjs",
     "preview": "node scripts/dev-server.cjs",
-    "eval": "node scripts/eval.cjs"
+    "eval": "node scripts/eval.cjs",
+    "agent:serve": "node scripts/agent-pattern-server.cjs",
+    "agent": "node scripts/beads-cli.cjs"
   },
   "dependencies": {
+    "@napi-rs/canvas": "1.2.1",
     "@types/three": "^0.184.1",
+    "image-size": "2.3.0",
+    "onnxruntime-node": "1.31.1",
     "onnxruntime-web": "1.31.1",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",

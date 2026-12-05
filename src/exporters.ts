@@ -12,6 +12,9 @@ export type PrintExportOptions = {
   authorName?: string;
   layerName?: string;
   layerLabelPrefix?: string;
+  rasterFontFamily?: string;
+  rasterPixelLimit?: number;
+  measureText?: (text: string, style: { size: number; bold?: boolean; italic?: boolean }) => number;
 };
 
 const PRINT_EXPORT_PPI = 330;
@@ -76,8 +79,18 @@ const WHITE = '#ffffff';
 const CHECKER_GRAY = '#eef2f6';
 const INK = '#111827';
 const DEFAULT_PRINT_OPTIONS = { showColorCodes: true, showGuideLines: true };
-const A4_RASTER_WIDTH = 2480;
-const A4_RASTER_HEIGHT = 3508;
+export const A4_RASTER_WIDTH = 2480;
+export const A4_RASTER_HEIGHT = 3508;
+
+type PrintCanvas = Pick<HTMLCanvasElement, 'width' | 'height' | 'getContext'>;
+type CanvasFactory<T extends PrintCanvas> = (width: number, height: number) => T;
+
+function createBrowserCanvas(width: number, height: number): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  return canvas;
+}
 
 export function downloadPrintPng(project: BeadProject, options: PrintExportOptions = DEFAULT_PRINT_OPTIONS): void {
   printLayerProjects(project, options).forEach((item) => {
@@ -95,7 +108,7 @@ export function downloadPrintPdf(project: BeadProject, options: PrintExportOptio
     const layerOptions = { ...options, layerName: item.layerName, transparentBackground: false };
     const canvas = renderPrintCanvas(item.project, layerOptions);
     const jpegBytes = canvasJpegBytes(canvas);
-    const pdf = createSingleImagePdf(jpegBytes, canvas.width, canvas.height, PRINT_EXPORT_PPI);
+    const pdf = createSingleImagePdf(jpegBytes, canvas.width, canvas.height);
     downloadBlob(`${printFileName(layerOptions)}.pdf`, pdf, 'application/pdf');
   });
 }
@@ -109,29 +122,64 @@ export function downloadPrintSvg(project: BeadProject, options: PrintExportOptio
 }
 
 export function downloadBoardPdf(project: BeadProject, options: PrintExportOptions = DEFAULT_PRINT_OPTIONS): void {
+  const pageOptions = { ...options, projectName: options.projectName?.trim() || project.name };
+  if (boardPageCount(project) <= 0) return;
+  const pdf = renderBoardPdf(project, pageOptions, createBrowserCanvas, canvasJpegBytes);
+  downloadBlob(`${printFileName(pageOptions)}-A4.pdf`, pdf, 'application/pdf');
+}
+
+function boardDimensions(project: BeadProject) {
   const boardWidth = resolveBoardSize(project.boardSettings?.boardWidth);
   const boardHeight = resolveBoardSize(project.boardSettings?.boardHeight);
-  const columns = Math.ceil(project.width / boardWidth);
-  const rows = Math.ceil(project.height / boardHeight);
-  if (columns <= 0 || rows <= 0) return;
+  return { boardWidth, boardHeight, columns: Math.ceil(project.width / boardWidth), rows: Math.ceil(project.height / boardHeight) };
+}
 
-  const canvas = document.createElement('canvas');
-  canvas.width = A4_RASTER_WIDTH;
-  canvas.height = A4_RASTER_HEIGHT;
-  const surface = canvasSurface(canvasContext(canvas));
-  const pageOptions = { ...options, projectName: options.projectName?.trim() || project.name };
+export function boardPageCount(project: BeadProject): number {
+  const { columns, rows } = boardDimensions(project);
+  return columns * rows;
+}
+
+export function renderBoardPdf<T extends PrintCanvas>(
+  project: BeadProject,
+  options: PrintExportOptions,
+  createCanvas: CanvasFactory<T>,
+  encodeJpeg: (canvas: T) => Uint8Array,
+  tiles = planBoardPages(project),
+): Blob {
+  const canvas = createCanvas(A4_RASTER_WIDTH, A4_RASTER_HEIGHT);
   // 复用一张画布，仅保留已编码的 JPEG，避免分板多时同时占用多张大画布。
-  const pages = Array.from({ length: columns * rows }, (_, index) => {
+  const pages = tiles.map((tile) => {
+    renderBoardPage(canvasContext(canvas), project, options, tile, tiles.length);
+    return { jpegBytes: encodeJpeg(canvas), width: canvas.width, height: canvas.height };
+  });
+  return createMultiPagePdf(pages);
+}
+
+export function planBoardPages(project: BeadProject): BoardTile[] {
+  const { boardWidth, boardHeight, columns, rows } = boardDimensions(project);
+  return Array.from({ length: columns * rows }, (_, index) => {
     const row = Math.floor(index / columns);
     const column = index % columns;
     const x = column * boardWidth;
     const y = row * boardHeight;
     const width = Math.min(boardWidth, project.width - x);
     const height = Math.min(boardHeight, project.height - y);
-    drawBoardPage(surface, project, pageOptions, { row, column, x, y, width, height }, columns * rows);
-    return { jpegBytes: canvasJpegBytes(canvas), width: canvas.width, height: canvas.height };
+    return {
+      index, row, column, x, y, width, height,
+      overlapRight: Math.min(2, project.width - x - width),
+      overlapBottom: Math.min(2, project.height - y - height),
+    };
   });
-  downloadBlob(`${printFileName(pageOptions)}-A4.pdf`, createMultiPagePdf(pages), 'application/pdf');
+}
+
+export function renderBoardPage(
+  context: CanvasRenderingContext2D,
+  project: BeadProject,
+  options: PrintExportOptions,
+  tile: BoardTile,
+  total: number,
+): void {
+  drawBoardPage(canvasSurface(context, options.rasterFontFamily), project, options, tile, total);
 }
 
 type Rect = { x: number; y: number; width: number; height: number };
@@ -152,7 +200,7 @@ type PrintSurface = {
   checker(rect: Rect): void;
 };
 type PrintGrid = Rect & { columns: number; rows: number; cellSize: number; labelBand: number };
-type BoardTile = Rect & { row: number; column: number };
+type BoardTile = Rect & { index: number; row: number; column: number; overlapRight: number; overlapBottom: number };
 type PrintUsage = ReturnType<typeof summarizeProjectUsage>;
 
 function printLayout(project: BeadProject, options: PrintExportOptions) {
@@ -182,15 +230,26 @@ function makeGrid(x: number, y: number, columns: number, rows: number, cellSize:
 }
 
 export function renderPrintCanvas(project: BeadProject, options: PrintExportOptions): HTMLCanvasElement {
+  return renderPrintRaster(project, options, createBrowserCanvas).canvas;
+}
+
+export function renderPrintRaster<T extends PrintCanvas>(
+  project: BeadProject,
+  options: PrintExportOptions,
+  createCanvas: CanvasFactory<T>,
+) {
   const layout = printLayout(project, options);
-  const scale = resolvePrintScale(layout.width, layout.height);
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.ceil(layout.width * scale);
-  canvas.height = Math.ceil(layout.height * scale);
+  const printScale = resolvePrintScale(layout.width, layout.height);
+  const scale = options.rasterPixelLimit === undefined ? printScale : Math.min(
+    printScale,
+    MAX_EXPORT_CANVAS_SIDE / Math.max(layout.width, layout.height),
+    Math.sqrt(options.rasterPixelLimit / ((layout.width + 1) * (layout.height + 1))),
+  );
+  const canvas = createCanvas(Math.ceil(layout.width * scale), Math.ceil(layout.height * scale));
   const context = canvasContext(canvas);
   context.scale(scale, scale);
-  drawPrintLayout(canvasSurface(context), layout, options);
-  return canvas;
+  drawPrintLayout(canvasSurface(context, options.rasterFontFamily), layout, options);
+  return { canvas, grid: layout.grid, scale };
 }
 
 export function renderPrintSVG(project: BeadProject, options: PrintExportOptions): string {
@@ -198,18 +257,18 @@ export function renderPrintSVG(project: BeadProject, options: PrintExportOptions
   if (layout.pattern.width > 150 || layout.pattern.height > 150) {
     console.warn(`SVG 图纸尺寸为 ${layout.pattern.width}×${layout.pattern.height} 格，导出文件可能较大。`);
   }
-  const surface = svgSurface(layout.width, layout.height);
+  const surface = svgSurface(layout.width, layout.height, options.measureText);
   drawPrintLayout(surface, layout, options);
   return surface.finish();
 }
 
-function canvasContext(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
+function canvasContext(canvas: PrintCanvas): CanvasRenderingContext2D {
   const context = canvas.getContext('2d');
   if (!context) throw new Error('无法创建导出画布的 2D 上下文。');
   return context;
 }
 
-function canvasSurface(context: CanvasRenderingContext2D): PrintSurface {
+function canvasSurface(context: CanvasRenderingContext2D, fontFamily = PRINT_FONT): PrintSurface {
   return {
     rect({ x, y, width, height }, fill, stroke, radius) {
       context.fillStyle = fill;
@@ -227,7 +286,7 @@ function canvasSurface(context: CanvasRenderingContext2D): PrintSurface {
     },
     text(text, x, y, { size, fill, align = 'left', bold, italic, maxWidth }) {
       context.fillStyle = fill;
-      context.font = `${italic ? 'italic ' : ''}${bold ? '700 ' : ''}${size}px ${PRINT_FONT}`;
+      context.font = `${italic ? 'italic ' : ''}${bold ? '700 ' : ''}${size}px ${fontFamily}`;
       context.textAlign = align;
       context.textBaseline = 'middle';
       if (maxWidth === undefined) context.fillText(text, x, y);
@@ -258,7 +317,7 @@ function canvasSurface(context: CanvasRenderingContext2D): PrintSurface {
   };
 }
 
-function svgSurface(width: number, height: number): PrintSurface & { finish(): string } {
+function svgSurface(width: number, height: number, measureText?: PrintExportOptions['measureText']): PrintSurface & { finish(): string } {
   const nodes = [`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" font-family="${PRINT_FONT}">`];
   // 棋盘格按格复用同一个矢量图案。空白模式不生成空格节点。
   const checkerCells: string[] = [];
@@ -277,12 +336,14 @@ function svgSurface(width: number, height: number): PrintSurface & { finish(): s
       const corners = radius ? ` rx="${radius}"` : '';
       nodes.push(`<rect x="${x}" y="${y}" width="${w}" height="${h}" ${paint('fill', fill)}${outline}${corners}/>`);
     },
-    text(text, x, y, { size, fill, align = 'left', bold, italic }) {
+    text(text, x, y, { size, fill, align = 'left', bold, italic, maxWidth }) {
+      const width = maxWidth === undefined ? 0 : measureText?.(text, { size, bold, italic }) ?? 0;
+      const fit = maxWidth !== undefined && width > maxWidth ? ` textLength="${maxWidth}" lengthAdjust="spacingAndGlyphs"` : '';
       const anchor = { left: 'start', center: 'middle', right: 'end' }[align];
       const weight = bold ? ' font-weight="700"' : '';
       const slant = italic ? ' font-style="italic"' : '';
       const validText = text.replace(/[^\u0009\u000a\u000d\u0020-\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]/gu, '');
-      nodes.push(`<text x="${x}" y="${y}" text-anchor="${anchor}" dominant-baseline="central" font-size="${size}" ${paint('fill', fill)}${weight}${slant}>${escapeXml(validText)}</text>`);
+      nodes.push(`<text x="${x}" y="${y}" text-anchor="${anchor}" dominant-baseline="central" font-size="${size}" ${paint('fill', fill)}${weight}${slant}${fit}>${escapeXml(validText)}</text>`);
     },
     lines(segments, stroke) {
       if (segments.length === 0) return;
@@ -326,7 +387,7 @@ function drawPrintLayout(surface: PrintSurface, layout: ReturnType<typeof printL
   }
   const beads = usage.reduce((sum, row) => sum + row.count, 0);
   const title = `${printDisplayName(options)} [${pattern.width}x${pattern.height}/${pattern.activeBrand}/${usage.length}色/共${beads}颗]`;
-  surface.text(title, margin, margin + 16, { size: 26, fill: INK, bold: true });
+  surface.text(title, margin, margin + 16, { size: 26, fill: INK, bold: true, maxWidth: width - 2 * margin });
   surface.text('Perler Beads Generator', margin, margin + 40, { size: 12, fill: '#6b7280' });
   const author = options.authorName?.trim();
   if (author) {
@@ -455,8 +516,7 @@ function drawBoardPage(surface: PrintSurface, project: BeadProject, options: Pri
   const margin = 120;
   const labelBand = 72;
   const gridTop = 320;
-  const rightOverlap = Math.min(2, project.width - tile.x - tile.width);
-  const bottomOverlap = Math.min(2, project.height - tile.y - tile.height);
+  const { overlapRight: rightOverlap, overlapBottom: bottomOverlap } = tile;
   const columns = tile.width + rightOverlap;
   const rows = tile.height + bottomOverlap;
   const availableWidth = A4_RASTER_WIDTH - 2 * (margin + labelBand);
@@ -870,8 +930,8 @@ function canvasJpegBytes(canvas: HTMLCanvasElement): Uint8Array {
 type PdfImage = { jpegBytes: Uint8Array; width: number; height: number };
 type PdfPageSize = { width: number; height: number };
 
-function createSingleImagePdf(jpegBytes: Uint8Array, imageWidth: number, imageHeight: number, ppi: number): Blob {
-  const width = Math.max(480, (imageWidth / ppi) * 72);
+export function createSingleImagePdf(jpegBytes: Uint8Array, imageWidth: number, imageHeight: number): Blob {
+  const width = Math.max(480, (imageWidth / PRINT_EXPORT_PPI) * 72);
   const height = width * (imageHeight / imageWidth);
   return createImagePdf([{ jpegBytes, width: imageWidth, height: imageHeight }], { width, height });
 }
