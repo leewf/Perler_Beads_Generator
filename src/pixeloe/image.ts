@@ -50,17 +50,6 @@ export function median(values: Float32Array): number {
   return values[k];
 }
 
-export function flatten(image: PixelImage): Uint8ClampedArray {
-  const { data } = image;
-  const rgb = new Uint8ClampedArray(data.length);
-  for (let i = 0; i < data.length; i += 4) {
-    const alpha = data[i + 3] / 255;
-    for (let ch = 0; ch < 3; ch++) rgb[i + ch] = data[i + ch] * alpha + 255 * (1 - alpha);
-    rgb[i + 3] = 255;
-  }
-  return rgb;
-}
-
 export function toPlanar(rgba: Uint8ClampedArray, w: number, h: number): PlanarImage {
   const out = planar(w, h);
   const n = w * h;

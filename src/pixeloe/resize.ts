@@ -141,6 +141,16 @@ function coverageTaps(input: number, output: number, o: number): Taps {
   return { start, weights };
 }
 
+function coverageResampler(width: number, height: number, w: number, h: number) {
+  const temp = new Float32Array(width * h);
+  const rows = Array.from({ length: h }, (_, o) => coverageTaps(height, h, o));
+  const columns = Array.from({ length: w }, (_, o) => coverageTaps(width, w, o));
+  return (source: Float32Array, target: Float32Array): void => {
+    resizePlane(source, temp, width, width, rows, height, false);
+    resizePlane(temp, target, width, w, columns, width, true);
+  };
+}
+
 export function resizeAlpha(image: PixelImage, w: number, h: number): Float32Array {
   const out = new Float32Array(w * h);
   const data = image.data;
@@ -153,10 +163,49 @@ export function resizeAlpha(image: PixelImage, w: number, h: number): Float32Arr
   if (allOpaque) return out.fill(255);
   const src = new Float32Array(image.width * image.height);
   for (let i = 0; i < src.length; i++) src[i] = data[i * 4 + 3];
-  const temp = new Float32Array(image.width * h);
-  const rows = Array.from({ length: h }, (_, o) => coverageTaps(image.height, h, o));
-  const columns = Array.from({ length: w }, (_, o) => coverageTaps(image.width, w, o));
-  resizePlane(src, temp, image.width, image.width, rows, image.height, false);
-  resizePlane(temp, out, image.width, w, columns, image.width, true);
+  coverageResampler(image.width, image.height, w, h)(src, out);
   return out;
+}
+
+/** 预乘后做面积采样，再为下游 RGB 算法延展可见颜色，避免把透明区当作白底。 */
+export function resizeForegroundColors(image: PixelImage, w: number, h: number): PlanarImage {
+  const { data, width, height } = image;
+  const filtered = planar(w, h);
+  const n = w * h;
+  const coverage = new Float32Array(n);
+  const source = new Float32Array(width * height);
+  const resample = coverageResampler(width, height, w, h);
+  for (let i = 0; i < source.length; i++) source[i] = data[i * 4 + 3];
+  resample(source, coverage);
+  for (let ch = 0; ch < 3; ch++) {
+    const result = plane(filtered, ch);
+    for (let i = 0; i < source.length; i++) source[i] = data[i * 4 + ch] * data[i * 4 + 3] / 255;
+    resample(source, result);
+    for (let i = 0; i < n; i++) if (coverage[i] > 0) result[i] /= coverage[i];
+  }
+  extendForegroundColors(filtered, coverage);
+  return filtered;
+}
+
+function extendForegroundColors(image: PlanarImage, coverage: Float32Array): void {
+  const { w, h, data } = image;
+  const n = w * h;
+  const queue = new Uint32Array(n);
+  let end = 0;
+  for (let i = 0; i < n; i++) if (coverage[i] > 0) queue[end++] = i;
+  const visit = (target: number, source: number) => {
+    if (coverage[target] > 0) return;
+    coverage[target] = 1;
+    queue[end++] = target;
+    for (let ch = 0; ch < 3; ch++) data[ch * n + target] = data[ch * n + source];
+  };
+  // 多起点广度优先遍历只修改 RGB 工作图。格 alpha 始终使用原蒙版的面积积分。
+  for (let head = 0; head < end; head++) {
+    const i = queue[head];
+    const x = i % w;
+    if (x > 0) visit(i - 1, i);
+    if (x + 1 < w) visit(i + 1, i);
+    if (i >= w) visit(i - w, i);
+    if (i < n - w) visit(i + w, i);
+  }
 }

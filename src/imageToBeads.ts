@@ -2,6 +2,7 @@ import { deltaE2000 } from './colorScience';
 import { colorDistance, nearestPaletteColor, nearestPaletteColorLab, palette } from './palette';
 import { fileToPixelImage } from './pipeline/pixels';
 import type { PixelImage } from './pipeline/pixels';
+import { resizeAlpha } from './pixeloe/resize';
 import type { ConvertOptions, ConvertResult, GenerationStyle, PaletteColor } from './types';
 
 type StyleProfile = {
@@ -18,6 +19,7 @@ type SampledCell = {
   samples: Array<[number, number, number]>;
   average: [number, number, number] | null;
   backgroundShare: number;
+  sampleWeights?: number[];
 };
 
 type MatchColor = (rgb: [number, number, number]) => PaletteColor;
@@ -56,7 +58,7 @@ export async function imageFileToBeads(file: File, options: ConvertOptions): Pro
   return imageDataToBeads(image, options);
 }
 
-export function imageDataToBeads(image: PixelImage, options: ConvertOptions, inputMode: 'sample' | 'grid' = 'sample'): ConvertResult {
+export function imageDataToBeads(image: PixelImage, options: ConvertOptions, inputMode: 'sample' | 'grid' | 'alpha-area' = 'sample'): ConvertResult {
   const { width: sourceWidth, height: sourceHeight, data } = image;
   if (!Number.isSafeInteger(sourceWidth) || !Number.isSafeInteger(sourceHeight) || sourceWidth <= 0 || sourceHeight <= 0) {
     throw new RangeError('图像宽高必须为正整数。');
@@ -83,9 +85,10 @@ export function imageDataToBeads(image: PixelImage, options: ConvertOptions, inp
   const backgroundColor = options.backgroundMode === 'keep'
     ? options.backgroundColor
     : estimateBackgroundColor(data, sourceWidth, sourceHeight);
+  const coverage = inputMode === 'alpha-area' ? resizeAlpha(image, width, height) : undefined;
   const sampledCells = fromGrid
     ? readPixelGrid(data, options, backgroundColor)
-    : sampleGridCells(data, sourceWidth, sourceHeight, width, height, options, backgroundColor, profile, speckleStrength);
+    : sampleGridCells(data, sourceWidth, sourceHeight, width, height, options, backgroundColor, profile, speckleStrength, coverage);
   const rankMatch = cacheSampleMatches(activePalette, nearest);
   const ranked = rankPaletteColors(sampledCells, options, activePalette, profile, rankMatch);
   const candidateLimit = options.maxColors === 1 ? 1 : Math.max(2, options.maxColors);
@@ -144,6 +147,7 @@ function sampleGridCells(
   detectedBackgroundColor: [number, number, number],
   profile: StyleProfile,
   speckleStrength: number,
+  coverage?: Float32Array,
 ): SampledCell[] {
   const cells: SampledCell[] = [];
   const totalSamples = profile.sampleSide * profile.sampleSide;
@@ -151,6 +155,8 @@ function sampleGridCells(
     for (let x = 0; x < width; x += 1) {
       const samples: Array<[number, number, number]> = [];
       let backgroundCount = 0;
+      const sampleWeights: number[] | undefined = coverage ? [] : undefined;
+      let foregroundWeight = 0;
       let r = 0;
       let g = 0;
       let b = 0;
@@ -168,15 +174,18 @@ function sampleGridCells(
           const index = (sourceY * sourceWidth + sourceX) * 4;
           const alpha = data[index + 3];
           const rgb: [number, number, number] = [data[index], data[index + 1], data[index + 2]];
-          if (isBackgroundSample(alpha, rgb, options, detectedBackgroundColor)) {
+          if (coverage ? alpha === 0 : isBackgroundSample(alpha, rgb, options, detectedBackgroundColor)) {
             backgroundCount += 1;
             continue;
           }
           const simplified = simplifySourceRgb(rgb, speckleStrength);
+          const weight = coverage ? alpha / 255 : 1;
           samples.push(simplified);
-          r += simplified[0];
-          g += simplified[1];
-          b += simplified[2];
+          sampleWeights?.push(weight);
+          foregroundWeight += weight;
+          r += simplified[0] * weight;
+          g += simplified[1] * weight;
+          b += simplified[2] * weight;
         }
       }
 
@@ -184,9 +193,10 @@ function sampleGridCells(
         samples,
         average:
           samples.length > 0
-            ? [Math.round(r / samples.length), Math.round(g / samples.length), Math.round(b / samples.length)]
+            ? [Math.round(r / foregroundWeight), Math.round(g / foregroundWeight), Math.round(b / foregroundWeight)]
             : null,
-        backgroundShare: backgroundCount / totalSamples,
+        backgroundShare: coverage ? 1 - coverage[y * width + x] / 255 : backgroundCount / totalSamples,
+        sampleWeights,
       });
     }
   }
@@ -218,11 +228,12 @@ function rankPaletteColors(
   let total = 0;
   sampledCells.forEach((cell) => {
     if (cell.backgroundShare >= profile.backgroundThreshold || cell.samples.length === 0) return;
-    cell.samples.forEach((rgb) => {
-      total += 1;
+    cell.samples.forEach((rgb, i) => {
+      const weight = cell.sampleWeights?.[i] ?? 1;
+      total += weight;
       const color = matchColor(rgb);
       const bucket = counts.get(color.id) ?? { color, count: 0 };
-      bucket.count += 1;
+      bucket.count += weight;
       counts.set(color.id, bucket);
     });
   });
@@ -389,16 +400,19 @@ function chooseCellColor(cell: SampledCell, profile: StyleProfile, matchColor: M
   const average = occupiedAverage(cell, profile);
   if (!average) return null;
   const counts = new Map<string, { color: PaletteColor; count: number }>();
-  cell.samples.forEach((rgb) => {
+  let totalWeight = 0;
+  cell.samples.forEach((rgb, i) => {
+    const weight = cell.sampleWeights?.[i] ?? 1;
+    totalWeight += weight;
     const color = matchColor(rgb);
     const bucket = counts.get(color.id) ?? { color, count: 0 };
-    bucket.count += 1;
+    bucket.count += weight;
     counts.set(color.id, bucket);
   });
   const ranked = [...counts.values()].sort((a, b) => b.count - a.count);
   const primary = ranked[0];
   if (!primary) return null;
-  const primaryShare = primary.count / cell.samples.length;
+  const primaryShare = primary.count / totalWeight;
   if (primaryShare >= profile.dominanceThreshold || !profile.useAverageFallback) {
     return primary.color.id;
   }

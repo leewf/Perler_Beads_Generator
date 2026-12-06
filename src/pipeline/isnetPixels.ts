@@ -1,5 +1,8 @@
 import type { PixelImage } from './pixels.js';
 
+// 浏览器和 Node 共用该 RGBA 后处理。
+export { refineAlphaMatte as applyAlphaMatte } from './alphaMatting.js';
+
 export const INPUT_SIZE = 1024;
 const MAX_INFERENCE_SIDE = 2048;
 
@@ -61,7 +64,17 @@ export function prepareInput(image: PixelImage): Float32Array {
   return input;
 }
 
-export function buildMask(values: Float32Array, maskWidth: number, maskHeight: number, width: number, height: number) {
+function checkedPixelCount(width: number, height: number): number {
+  const count = width * height;
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1 || !Number.isSafeInteger(count)) {
+    throw new RangeError('图像和蒙版的宽高必须为正整数，像素数必须在有效范围内。');
+  }
+  return count;
+}
+
+export function buildMask(values: Float32Array, maskWidth: number, maskHeight: number, width: number, height: number): Float32Array {
+  if (checkedPixelCount(maskWidth, maskHeight) !== values.length) throw new RangeError('ISNet 蒙版长度与尺寸不匹配。');
+  checkedPixelCount(width, height);
   let min = Infinity;
   let max = -Infinity;
   for (const value of values) {
@@ -69,43 +82,12 @@ export function buildMask(values: Float32Array, maskWidth: number, maskHeight: n
     min = Math.min(min, value);
     max = Math.max(max, value);
   }
-  // rembg 对 sigmoid 输出做逐图 min-max。双线性缩放与线性归一化可交换。
-  const cutoff = max > min ? (min + max) / 2 : 0.5;
-  const horizontal = sampleAxis(maskWidth, width);
-  const vertical = sampleAxis(maskHeight, height);
-  const binary = new Uint8Array(width * height);
-  for (let y = 0; y < height; y += 1) {
-    const top = vertical.left[y] * maskWidth;
-    const bottom = vertical.right[y] * maskWidth;
-    const dy = vertical.fraction[y];
-    for (let x = 0; x < width; x += 1) {
-      const left = horizontal.left[x];
-      const right = horizontal.right[x];
-      const dx = horizontal.fraction[x];
-      const a = values[top + left] * (1 - dx) + values[top + right] * dx;
-      const b = values[bottom + left] * (1 - dx) + values[bottom + right] * dx;
-      binary[y * width + x] = Number(a * (1 - dy) + b * dy >= cutoff);
-    }
+  // 仅在有明显前、背景信号的场景沿用 rembg 的逐图归一化，避免低对比蒙版被拉满。
+  const normalize = min < 0.3 && max > 0.7;
+  const mask = resizeChannels(values, maskWidth, maskHeight, width, height, 1);
+  for (let i = 0; i < mask.length; i++) {
+    const value = normalize ? (mask[i] - min) / (max - min) : mask[i];
+    mask[i] = Math.max(0, Math.min(1, value));
   }
-  return binary;
-}
-
-export function applyFeatheredMask(image: PixelImage, mask: Uint8Array): PixelImage {
-  const { width, height, data } = image;
-  for (let y = 0; y < height; y += 1) {
-    const top = Math.max(0, y - 1) * width;
-    const row = y * width;
-    const bottom = Math.min(height - 1, y + 1) * width;
-    for (let x = 0; x < width; x += 1) {
-      const left = Math.max(0, x - 1);
-      const right = Math.min(width - 1, x + 1);
-      // 半径 1px 的二项核，只在蒙版边缘产生半透明像素。
-      const weight = mask[top + left] + 2 * mask[top + x] + mask[top + right]
-        + 2 * mask[row + left] + 4 * mask[row + x] + 2 * mask[row + right]
-        + mask[bottom + left] + 2 * mask[bottom + x] + mask[bottom + right];
-      const alpha = (row + x) * 4 + 3;
-      data[alpha] = data[alpha] * weight / 16;
-    }
-  }
-  return image;
+  return mask;
 }

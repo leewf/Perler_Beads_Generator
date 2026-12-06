@@ -24,7 +24,7 @@ async function openSession(ort) {
 
 async function infer(image) {
   const ort = require('onnxruntime-node');
-  const { applyFeatheredMask, buildMask, INPUT_SIZE, prepareInput } = await import('../generated/dist/src/pipeline/isnetPixels.js');
+  const { applyAlphaMatte, buildMask, INPUT_SIZE, prepareInput } = await import('../generated/dist/src/pipeline/isnetPixels.js');
   session ??= await openSession(ort);
   const input = new ort.Tensor('float32', prepareInput(image), [1, 3, INPUT_SIZE, INPUT_SIZE]);
   let output;
@@ -38,7 +38,7 @@ async function infer(image) {
       throw new Error('ISNet 蒙版格式不受支持。');
     }
     const mask = buildMask(values, width, height, image.width, image.height);
-    return applyFeatheredMask({ ...image, data: image.data.slice() }, mask);
+    return applyAlphaMatte({ ...image, data: image.data.slice() }, mask);
   } finally {
     input.dispose();
     output?.dispose();

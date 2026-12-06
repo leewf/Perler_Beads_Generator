@@ -1,7 +1,7 @@
 import type { BackgroundAiProvider, BackgroundAiRequest, BackgroundAiResponse } from './aiBgRemoval';
 import type { PixelImage } from './pixels';
 import type { InferenceSession } from 'onnxruntime-web';
-import { applyFeatheredMask, buildMask, INPUT_SIZE, prepareInput } from './isnetPixels.js';
+import { applyAlphaMatte, buildMask, INPUT_SIZE, prepareInput } from './isnetPixels.js';
 
 type Ort = typeof import('onnxruntime-web');
 type Progress = Omit<Extract<BackgroundAiResponse, { type: 'progress' }>, 'id' | 'type'>;
@@ -86,7 +86,7 @@ async function removeBackground(image: PixelImage, report: Report): Promise<Pixe
   try {
     for (const provider of providers) {
       const bytes = active ? undefined : (model ??= await downloadModel(report));
-      let mask: Uint8Array;
+      let mask: Float32Array;
       try {
         if (bytes) {
           report({ stage: 'initializing', percent: 0, provider });
@@ -114,7 +114,7 @@ async function removeBackground(image: PixelImage, report: Report): Promise<Pixe
         preferWebGpu = false;
         continue;
       }
-      const result = applyFeatheredMask(image, mask);
+      const result = applyAlphaMatte(image, mask);
       report({ stage: 'done', percent: 100, provider });
       return result;
     }

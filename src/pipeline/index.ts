@@ -79,7 +79,7 @@ export async function runPipelineOnImage(
 
   await announce('match', onProgress);
   // PixelOE 输出已是目标宽×高。每个 RGBA 对应一格，只复用色卡匹配、可选抖动和格级整理。
-  const inputMode = processing.pixelate === 'pixeloe' ? 'grid' : 'sample';
+  const inputMode = processing.pixelate === 'pixeloe' ? 'grid' : background === 'ai' ? 'alpha-area' : 'sample';
   const result = imageDataToBeads(image, { ...options, width, backgroundMode: legacyBackground }, inputMode);
   onProgress?.('quality');
   const qualityReport = analyzePattern(result.cells, result.width, result.height, options.maxColors);

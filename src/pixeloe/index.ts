@@ -4,10 +4,10 @@
 
 import { matchColor } from './color.js';
 import { downscale, type DownscaleMode } from './downscale.js';
-import { flatten, planar, toPlanar, toRgba, type PixelImage, type PlanarImage } from './image.js';
+import { planar, toPlanar, toRgba, type PixelImage, type PlanarImage } from './image.js';
 import { expandOutline, expansionWeight, sharpen, type SharpenMode, type WeightMapping, type WeightNormalize } from './outline.js';
 import { quantize, type DitherMode, type QuantMode } from './palette.js';
-import { resize, resizeAlpha, resizeRgbBytes } from './resize.js';
+import { resize, resizeAlpha, resizeForegroundColors, resizeRgbBytes } from './resize.js';
 
 export type { PixelImage, DownscaleMode, SharpenMode, WeightMapping, WeightNormalize, DitherMode, QuantMode };
 
@@ -70,14 +70,17 @@ export function pixeloeDownscale(image: PixelImage, options: PixeloeOptions): Pi
   const workWidth = width * patchSize;
   const workHeight = height * patchSize;
   checkInteger('工作图像字节数', workWidth * workHeight * 4, 1);
-  const input = toPlanar(resizeRgbBytes(flatten(image), image.width, image.height, workWidth, workHeight), workWidth, workHeight);
+  const alpha = resizeAlpha(image, width, height);
+  if (alpha.every((value) => value < 0.5)) return { width, height, data: new Uint8ClampedArray(width * height * 4) };
+  const input = alpha.every((value) => value === 255)
+    ? toPlanar(resizeRgbBytes(image.data, image.width, image.height, workWidth, workHeight), workWidth, workHeight)
+    : resizeForegroundColors(image, workWidth, workHeight);
   const weighted = colors > 0 && !strictPalette && quantMode !== 'kmeans';
   const weights = thickness > 0 || weighted ? expansionWeight(input, patchSize, weightMapping, weightNormalize) : undefined;
   const expanded = thickness > 0 && weights ? expandOutline(input, weights, thickness) : input;
   const sharpened = sharpen(expanded, sharpenMode, sharpenFactor);
   const matched = colorMatch ? matchColor(sharpened, input) : sharpened;
   const down = downscale(matched, patchSize, mode);
-  const alpha = resizeAlpha(image, width, height);
   if (colors === 0) return toRgba(down, alpha);
 
   const paletteWeights = weighted && weights ? quantizationWeights(input, weights, width, height) : undefined;
