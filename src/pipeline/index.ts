@@ -1,5 +1,8 @@
+import { previewPatternEdit } from '../editing/index.js';
 import { imageDataToBeads, maskLegacyBackground } from '../imageToBeads.js';
 import { pixeloeDownscale } from '../pixeloe/index.js';
+import { resizeAlpha } from '../pixeloe/resize.js';
+import { createProject, withCells } from '../project.js';
 import { analyzePattern, type QualityReport } from '../quality/patternQA.js';
 import type { ConvertOptions, ConvertResult } from '../types.js';
 import { removeBackgroundAI } from './aiBgRemoval.js';
@@ -13,6 +16,7 @@ export interface PipelineOptions extends ConvertOptions {
   stylize?: 'none' | 'realistic' | 'anime';
   backgroundRemoval?: 'keep' | 'remove-white' | 'edge-fill' | 'ai';
   edgeFillTolerance?: number;
+  repairFringe?: boolean;
 }
 
 type Progress = (stage: string) => void;
@@ -80,7 +84,22 @@ export async function runPipelineOnImage(
   await announce('match', onProgress);
   // PixelOE 输出已是目标宽×高。每个 RGBA 对应一格，只复用色卡匹配、可选抖动和格级整理。
   const inputMode = processing.pixelate === 'pixeloe' ? 'grid' : background === 'ai' ? 'alpha-area' : 'sample';
-  const result = imageDataToBeads(image, { ...options, width, backgroundMode: legacyBackground }, inputMode);
+  let result = imageDataToBeads(image, { ...options, width, backgroundMode: legacyBackground }, inputMode);
+  if (background === 'ai' && options.repairFringe !== false && result.totalBeads > 0 && result.totalBeads < result.cells.length) {
+    // 格级部分覆盖是自动修复的额外证据。完全不透明的衣物、裁切边和高光交给质检展示。
+    const coverage = inputMode === 'grid' ? undefined : resizeAlpha(image, result.width, result.height);
+    const hasFringeEvidence = (index: number) => {
+      const alpha = coverage ? Math.round(coverage[index]) : image.data[index * 4 + 3];
+      return alpha > 0 && alpha < 255;
+    };
+    const initial = withCells(createProject(result.width, result.height), result.cells);
+    const { project, afterQuality } = previewPatternEdit(initial, {
+      layerId: initial.activeLayerId,
+      operations: [{ type: 'repair_fringe' }],
+      constraints: { maxColors: options.maxColors },
+    }, hasFringeEvidence);
+    result = { ...result, cells: project.cells, totalBeads: afterQuality.metrics.totalBeads, colorsUsed: afterQuality.metrics.colorCount };
+  }
   onProgress?.('quality');
   const qualityReport = analyzePattern(result.cells, result.width, result.height, options.maxColors);
   return { ...result, qualityReport };

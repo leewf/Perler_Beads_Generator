@@ -130,6 +130,15 @@ async function main() {
     const report = JSON.parse(await fs.readFile(find('quality-report.json'), 'utf8'));
     assert.equal(report.revisionId, revisionId);
     assert.equal(report.quality.passed, true);
+    const exportedMetrics = report.quality.metrics;
+    for (const [value, cells] of [['fringe_count', 'fringe_cells'], ['jaggy_rate', 'jaggy_cells'], ['double_rate', 'double_cells']]) {
+      assert.equal(typeof state.quality.metrics[value], 'number');
+      assert.ok(Array.isArray(state.quality.metrics[cells]));
+      assert.equal(typeof exportedMetrics[value], 'number');
+      assert.ok(Array.isArray(exportedMetrics[cells]));
+      assert.ok(exportedMetrics[cells].length <= 50);
+    }
+    assert.deepEqual(report.quality.metrics, preview.quality.after.metrics);
     if (includeBoards) {
       const pdf = await fs.readFile(find('pattern-boards.pdf'));
       assert.equal(pdf.subarray(0, 5).toString('ascii'), '%PDF-');

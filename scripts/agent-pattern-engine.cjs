@@ -70,6 +70,7 @@ function generationOptions(options) {
     denoiseLevel: integer(options.denoiseLevel, 0, 0, 2, '降噪级别'),
     stylize: choice(options.stylize, 'none', ['none', 'realistic', 'anime'], '预处理风格'),
     dithering: options.dithering === true,
+    repairFringe: options.repairFringe,
   };
 }
 

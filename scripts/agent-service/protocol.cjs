@@ -81,6 +81,7 @@ const OPTIONS = Object.freeze({
   generationStyle: (value) => ['realistic', 'cartoon'].includes(value),
   colorMatch: (value) => ['weighted-rgb', 'ciede2000'].includes(value),
   dithering: (value) => typeof value === 'boolean',
+  repairFringe: (value) => typeof value === 'boolean',
   pixelate: (value) => ['legacy', 'pixeloe'].includes(value),
   denoiseLevel: (value) => inRange(value, 0, 2),
   stylize: (value) => ['none', 'realistic', 'anime'].includes(value),

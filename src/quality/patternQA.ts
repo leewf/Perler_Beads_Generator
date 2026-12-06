@@ -1,6 +1,7 @@
 import { completePalette } from '../palette.js';
 import { composeVisibleCells } from '../project.js';
 import type { BeadProject } from '../types.js';
+import { analyzePixelArt, type PixelArtMetrics } from './pixelArtMetrics.js';
 
 export type QualityLevel = 'ok' | 'warn' | 'error';
 
@@ -14,7 +15,7 @@ export type QualityCheck = {
   cells: CellCoordinate[];
 };
 
-export type QualityReport = {
+export type QualityReport = PixelArtMetrics & {
   totalBeads: number;
   isolatedBeadRatio: QualityCheck;
   floatingBeads: QualityCheck;
@@ -103,6 +104,7 @@ export function analyzePattern(
     colorCount: { value: colorCounts.size, level: excessColors.size > 0 ? 'error' : 'ok', cells: excessColorCells },
     // 留白比例用于观察构图，当前没有统一的告警阈值。
     emptyRatio: { value: ratio(emptyCells.length, cells.length), level: 'ok', cells: emptyCells },
+    ...analyzePixelArt({ cells, width, height }, totalBeads),
   };
 }
 
@@ -116,7 +118,7 @@ export type PatternInspection = {
   passed: boolean;
   errors: PatternFinding[];
   warnings: PatternFinding[];
-  metrics: {
+  metrics: PixelArtMetrics & {
     totalBeads: number;
     connectedComponents: number;
     disconnectedBeads: number;
@@ -179,7 +181,8 @@ export function inspectPattern(
 ): PatternInspection {
   const { width, height } = project;
   const cells = composedPatternCells(project);
-  const report = analyzePattern(cells, width, height, maxColors);
+  const { totalBeads, isolatedBeadRatio, floatingBeads: _floatingBeads, speckleRatio, colorCount, emptyRatio, ...pixelArtMetrics } =
+    analyzePattern(cells, width, height, maxColors);
   const { labels, sizes } = labelOccupiedComponents(cells, width, height);
   const errors: PatternFinding[] = [];
   const warnings: PatternFinding[] = [];
@@ -198,7 +201,7 @@ export function inspectPattern(
       unknownIds.add(color);
     }
   }
-  if (report.totalBeads === 0) {
+  if (totalBeads === 0) {
     errors.push({ code: 'empty_pattern', message: '合成图没有占用格。', cells: [] });
   }
   if (disconnected.length > 0) {
@@ -208,27 +211,28 @@ export function inspectPattern(
   if (unknown.length > 0) {
     errors.push({ code: 'unknown_color', message: `合成图含未知 MARD 色号 ${[...unknownIds].join('、')}。`, cells: unknown });
   }
-  if (report.colorCount.level === 'error') {
-    errors.push({ code: 'color_limit', message: `合成图使用 ${report.colorCount.value} 色，超过上限 ${maxColors}。`, cells: report.colorCount.cells });
+  if (colorCount.level === 'error') {
+    errors.push({ code: 'color_limit', message: `合成图使用 ${colorCount.value} 色，超过上限 ${maxColors}。`, cells: colorCount.cells });
   }
-  if (report.isolatedBeadRatio.level === 'warn') {
-    warnings.push({ code: 'isolated_color', message: '部分占用格四邻域内没有同色格。', cells: report.isolatedBeadRatio.cells });
+  if (isolatedBeadRatio.level === 'warn') {
+    warnings.push({ code: 'isolated_color', message: '部分占用格四邻域内没有同色格。', cells: isolatedBeadRatio.cells });
   }
-  if (report.speckleRatio.level === 'warn') {
-    warnings.push({ code: 'speckle', message: '部分色号在整张图纸中出现次数较少。', cells: report.speckleRatio.cells });
+  if (speckleRatio.level === 'warn') {
+    warnings.push({ code: 'speckle', message: '部分色号在整张图纸中出现次数较少。', cells: speckleRatio.cells });
   }
   return {
     passed: errors.length === 0,
     errors,
     warnings,
     metrics: {
-      totalBeads: report.totalBeads,
+      totalBeads,
+      ...pixelArtMetrics,
       connectedComponents: sizes.length,
       disconnectedBeads: disconnected.length,
-      isolatedBeadRatio: report.isolatedBeadRatio.value,
-      speckleRatio: report.speckleRatio.value,
-      colorCount: report.colorCount.value,
-      emptyRatio: report.emptyRatio.value,
+      isolatedBeadRatio: isolatedBeadRatio.value,
+      speckleRatio: speckleRatio.value,
+      colorCount: colorCount.value,
+      emptyRatio: emptyRatio.value,
     },
   };
 }

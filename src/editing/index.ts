@@ -3,6 +3,7 @@ import { composeVisibleCells } from '../project.js';
 import { composedPatternCells, inspectPattern, labelOccupiedComponents } from '../quality/patternQA.js';
 import type { CellCoordinate, PatternInspection } from '../quality/patternQA.js';
 import type { BeadLayer, BeadProject } from '../types.js';
+import { proposeFringeChanges, type FringeChange } from './fringe.js';
 import { containsCell, findOutlineFills, findSpurCells, regionCells } from './outline.js';
 import type { EditRegion } from './outline.js';
 
@@ -15,7 +16,8 @@ export type PatternEditOperation =
   | { type: 'remap_colors'; mapping: Record<string, string>; scope?: EditRegion }
   | { type: 'set_cells'; cells: Array<CellCoordinate & { colorId: CellColor }> }
   | { type: 'remove_spurs'; scope: EditRegion; maxSpurCells: number }
-  | { type: 'smooth_outline'; scope: EditRegion };
+  | { type: 'smooth_outline'; scope: EditRegion }
+  | { type: 'repair_fringe'; scope?: EditRegion };
 
 export type PatternEditConstraints = {
   protectedRegions?: EditRegion[];
@@ -38,7 +40,11 @@ export type PatternEditPreview = {
   afterQuality: PatternInspection;
 };
 
-export function previewPatternEdit(project: BeadProject, request: PatternEditRequest): PatternEditPreview {
+export function previewPatternEdit(
+  project: BeadProject,
+  request: PatternEditRequest,
+  hasFringeEvidence: (index: number) => boolean = () => true,
+): PatternEditPreview {
   if (!request || typeof request.layerId !== 'string' || request.layerId.length === 0) {
     throw new TypeError('编辑请求须提供目标图层 ID（layerId）。');
   }
@@ -122,6 +128,19 @@ export function previewPatternEdit(project: BeadProject, request: PatternEditReq
         }
         break;
       }
+      case 'repair_fringe': {
+        const scope = operation.scope === undefined ? fullGrid : validateRegion(operation.scope, width, height, '亮边修复选区');
+        if (!target.visible) break;
+        const visible = composeVisibleCells(nextLayers, width, height);
+        const above = composeVisibleCells(nextLayers.slice(layerIndex + 1), width, height);
+        const below = composeVisibleCells(nextLayers.slice(0, layerIndex), width, height);
+        const current = { ...project, layers: nextLayers, cells: visible };
+        const repaired = repairFringeLayer(current, request.layerId, (index) =>
+          cells[index] != null && above[index] == null && !isProtected(index) && hasFringeEvidence(index) &&
+          containsCell(scope, index % width, Math.floor(index / width)), below);
+        repaired.layers[layerIndex].cells.forEach((color, index) => changeCell(index, color));
+        break;
+      }
       default:
         throw new TypeError(`未知编辑操作（type）：${String(operationType)}。`);
     }
@@ -149,6 +168,44 @@ export function previewPatternEdit(project: BeadProject, request: PatternEditReq
     beforeQuality: inspectPattern(project, constraints.maxColors),
     afterQuality: inspectPattern(candidate, constraints.maxColors),
   };
+}
+
+class ConnectivityError extends Error {}
+
+function previewFringeBatch(project: BeadProject, layerId: string, cells: FringeChange[]): BeadProject {
+  if (cells.length === 0) return project;
+  try {
+    return previewPatternEdit(project, { layerId, operations: [{ type: 'set_cells', cells }] }).project;
+  } catch (error) {
+    if (!(error instanceof ConnectivityError)) throw error;
+    if (cells.length === 1) return project;
+    const middle = Math.floor(cells.length / 2);
+    const left = previewFringeBatch(project, layerId, cells.slice(0, middle));
+    return previewFringeBatch(left, layerId, cells.slice(middle));
+  }
+}
+
+function repairFringeLayer(
+  project: BeadProject,
+  layerId: string,
+  mayChange: (index: number) => boolean,
+  below: CellColor[],
+): BeadProject {
+  let current = project;
+  const attempted = new Set<number>();
+  for (let round = 0; round < 2; round += 1) {
+    // 第二轮处理新暴露的候选。清空不能露出下层的另一种颜色。
+    const proposed = proposeFringeChanges(current, (index) => !attempted.has(index) && mayChange(index));
+    const changes = proposed.filter(({ x, y, colorId }) => {
+      const index = y * project.width + x;
+      attempted.add(index);
+      return colorId != null || below[index] == null;
+    });
+    const next = previewFringeBatch(current, layerId, changes);
+    if (next === current) break;
+    current = next;
+  }
+  return current;
 }
 
 function legacyBaseLayer(cells: CellColor[]): BeadLayer {
@@ -198,12 +255,12 @@ function ensureConnectivity(before: CellColor[], after: CellColor[], width: numb
     const editedLabel = edited.labels[index];
     if (originalLabel < 0 || editedLabel < 0) continue;
     if (editedByOriginal[originalLabel] >= 0 && editedByOriginal[originalLabel] !== editedLabel) {
-      throw new Error(`修改破坏合成图的连通性，原有占用格在 (${index % width}, ${Math.floor(index / width)}) 处分离。`);
+      throw new ConnectivityError(`修改破坏合成图的连通性，原有占用格在 (${index % width}, ${Math.floor(index / width)}) 处分离。`);
     }
     editedByOriginal[originalLabel] = editedLabel;
     overlaps[editedLabel] = 1;
   }
   // 允许从空白建立一块图案，也允许合并或清除已有分量。
   if (original.sizes.length === 0 && edited.sizes.length <= 1) return;
-  if (overlaps.includes(0)) throw new Error('修改产生了与原有合成图断开的占用格，破坏连通性。');
+  if (overlaps.includes(0)) throw new ConnectivityError('修改产生了与原有合成图断开的占用格，破坏连通性。');
 }
